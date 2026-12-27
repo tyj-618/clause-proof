@@ -7,9 +7,7 @@ ValueError → 退出码 1（输入或校验失败），RuntimeError → 退出�
 或环境不可用）。typer.Exit / typer.Abort 都是 RuntimeError 的子类，必须先于
 RuntimeError 放行，否则会把正常退出改判成环境错误。
 
-ask 的路由在 route.apply_route 之上叠加任务书规定的演示级规则：任一引用未能
-在原文中定位即强制「转人工」。批量评测的路由不受引用质量影响（0003 §3），
-两种口径并存是刻意的：单合同演示里不可校验的结论一律交给人。
+ask、eval、曲线和策略重放均使用 route.decide。
 """
 
 from __future__ import annotations
@@ -19,13 +17,12 @@ import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
 
-from clauseproof import dataset, metrics, route, runner, storage
+from clauseproof import dataset, integrity, metrics, route, runner, storage
 from clauseproof.config import LLMConfig, load_config, prices_for
 from clauseproof.judge import CallMeta, Judge, LLMJudge
 from clauseproof.llm import LLMClient
@@ -44,7 +41,7 @@ from clauseproof.models import (
 )
 
 # 任务书规定的默认值与展示上限，非可调参数
-_DEFAULT_THRESHOLD = 0.8
+_DEFAULT_THRESHOLD = route.DEFAULT_THRESHOLD
 _DEFAULT_OUT_DIR = Path("results")
 _DEFAULT_REVIEW_RATES = "0.25,0.5,0.75,1.0"
 _MAX_CONSECUTIVE_FAILURES = 5
@@ -141,17 +138,15 @@ def _config_digest(config: LLMConfig) -> str:
     只覆盖影响模型行为的字段；不含 api_key（0004 §8 禁止凭据出现在任何输出）
     与本地缓存目录（不影响应答语义）。
     """
-    payload = "|".join(
-        (
-            config.protocol,
-            config.base_url,
-            config.model,
-            str(config.max_tokens),
-            config.reasoning_effort,
-            repr(config.temperature),
-        )
+    payload = (
+        config.protocol,
+        config.base_url,
+        config.model,
+        str(config.max_tokens),
+        config.reasoning_effort,
+        repr(config.temperature),
     )
-    return sha256(payload.encode("utf-8")).hexdigest()[:12]
+    return integrity.digest(payload)
 
 
 def _build_judge(config: LLMConfig) -> Judge:
@@ -252,11 +247,8 @@ def ask(
     config = load_config()
     judgment, call = _build_judge(config).judge(query)
     spans = locate(judgment.quotes, query.contract_text)
-    forced_human = any(not span.valid for span in spans)
-    route_result = (
-        Route.TO_HUMAN if forced_human else route.apply_route(judgment, _DEFAULT_THRESHOLD)
-    )
-    _print_ask(query, judgment, spans, route_result, forced_human, call)
+    judgment, result, reason = route.decide(judgment, spans, _DEFAULT_THRESHOLD)
+    _print_ask(query, judgment, spans, result, reason, call)
 
 
 def _load_contract_text(contract_id: str | None, file: Path | None) -> tuple[str, str]:
@@ -291,7 +283,7 @@ def _print_ask(
     judgment: Judgment,
     spans: Sequence[Span],
     route_result: Route,
-    forced_human: bool,
+    reason: str | None,
     call: CallMeta,
 ) -> None:
     """按任务书参考格式输出；行数 = 固定 8 行 + 引用行（至多 _MAX_QUOTE_LINES + 1）。"""
@@ -304,9 +296,10 @@ def _print_ask(
         verdict += "（模型输出解析失败）"
     lines.append(f"判定   {verdict}   confidence {judgment.confidence:.3f}")
     route_label = _ROUTE_LABEL[route_result]
-    if forced_human and judgment.present is not Presence.UNCERTAIN:
-        # UNCERTAIN 本就转人工，无需标注；这里只标注「因引用不可校验而被强制」
-        route_label += "（引用定位失败，已强制）"
+    if reason == "all_invalid":
+        route_label += "（全部引用无效，已降级）"
+    elif reason == "mixed_invalid":
+        route_label += "（部分引用无效，已强制）"
     lines.append(f"路由   {route_label}")
     lines.append("")
     if not spans:
@@ -358,7 +351,7 @@ def eval_run(
     """批量评测：抽样合同 × 六类条款，逐条判定并落盘。
 
     结束后打印运行摘要（条数、OK/失败/模糊、耗时、成本、平均单条耗时）。
-    同参数重复执行会跳过已完成的 query_id（断点续跑，不重复计费）。
+    身份一致时跳过已有记录（含失败），旧版无指纹运行只读。
 
     示例：
 
@@ -462,6 +455,9 @@ def report(
     （FR-7）。--curve 的阈值必须来自另一个运行（--thresholds-from）：阈值只应
     在开发集上选择，在同一批数据上既拟合又评估会让结果虚高（0003 §3）。
 
+    target_review_rate 仅约束拟合组，评估组 actual_review_rate 可能超出目标。
+    复核后准确率假设全部人工复核正确。默认展示记录值与阈值 0.8 的离线重放。
+
     示例：
 
         clauseproof report --run results/my-run.jsonl
@@ -490,17 +486,44 @@ def report(
         raise ValueError(
             "cli: --review-rates 违反 仅与 --curve 同用，期望 指定 --curve，实际 未指定"
         )
-    meta = storage.read_meta(meta_path)
-    records = list(storage.read_records(run))
-    gold = dataset.load_gold(split=meta.split, n_contracts=meta.n_contracts, seed=meta.seed)
+    meta, records, gold, kind = _load_sample(run)
     rep = metrics.compute(records, gold, seed=meta.seed, split=meta.split)
-    _print_report(meta, rep)
-    if curve and thresholds_from is not None:
-        raw_rates = _DEFAULT_REVIEW_RATES if review_rates is None else review_rates
-        rates = _parse_review_rates(raw_rates)
-        source_records, source_gold = _load_threshold_source(thresholds_from)
+    if curve:
+        source_meta, source_records, source_gold, _ = _load_sample(thresholds_from)
+        if source_meta.split != "dev":
+            raise ValueError("阈值只能在 dev 上拟合")
+        rates = _parse_review_rates(_DEFAULT_REVIEW_RATES if review_rates is None else review_rates)
         points = _curve_points(source_records, source_gold, records, gold, rates)
+    typer.echo(
+        f"{kind} 实际 {len({r.contract_id for r in records})} 份合同 · {len(records)} 条查询"
+    )
+    if meta.parent_run_id or kind == "subset":
+        typer.echo(f"派生 {meta.run_id} · 原始运行 {records[0].run_id} · 只读")
+    typer.echo(f"recorded 策略 {meta.policy or 'legacy'}")
+    _print_report(meta, rep)
+    _print_counts(route.summarize(records, gold, {}, 0))
+    typer.echo(f"replay 离线策略 {route.POLICY_VERSION} · 阈值 {_DEFAULT_THRESHOLD}")
+    replayed = [route.replay(r, _DEFAULT_THRESHOLD) for r in records]
+    _print_counts(route.summarize(replayed, gold, {}, 0))
+    changed = sum(a.judgment != b.judgment for a, b in zip(records, replayed, strict=True))
+    typer.echo(f"判定变化 {changed} 条")
+    typer.echo(
+        f"路由变化 {sum(r.route != x.route for r, x in zip(records, replayed, strict=True))} 条"
+    )
+    if curve:
+        count = len({r.contract_id for r in source_records})
+        typer.echo(f"拟合 {count} 份合同 · {len(source_records)} 条查询")
         _print_curve(run, thresholds_from, points)
+
+
+def _print_counts(point: route.RoutingPoint) -> None:
+    accuracy = "—" if point.auto_pass_accuracy is None else f"{point.auto_pass_accuracy:.4%}"
+    typer.echo(
+        f"样本 {point.n_human + point.n_auto} · 复核 {point.n_human} "
+        f"· 实际复核率 {point.actual_review_rate:.2%} "
+        f"· 自动通过 {point.n_auto} · 自动错误 {point.n_auto_wrong} "
+        f"· 自动准确率 {accuracy}"
+    )
 
 
 def _print_report(meta: RunMeta, rep: metrics.Report) -> None:
@@ -510,7 +533,8 @@ def _print_report(meta: RunMeta, rep: metrics.Report) -> None:
     p95 为整数、成本保留 3 位（同运行摘要口径）。
     """
     typer.echo(
-        f"运行 {meta.run_id} · split {meta.split} · {meta.n_contracts} contracts · seed {meta.seed}"
+        f"运行 {meta.run_id} · split {meta.split} · 采样池 {meta.n_contracts} contracts / "
+        f"{meta.n_queries} queries · seed {meta.seed}"
     )
     typer.echo(f"总计 {rep.n_total} 条 · OK {rep.n_ok} · 失败 {rep.n_failed}")
     typer.echo(
@@ -536,32 +560,15 @@ def _print_report(meta: RunMeta, rep: metrics.Report) -> None:
     typer.echo(f"全局 ECE {_fmt_opt(rep.ece)}")
 
 
-def _load_threshold_source(path: Path) -> tuple[list[Record], dict[str, GoldLabel]]:
-    """读取阈值来源运行：记录 + 按其自身 meta 重建的 gold。
-
-    route.select_thresholds 直接以 gold[query_id] 取标注，来源记录必须全部
-    在其 gold 中；缺失在此前置校验为 ValueError（退出码 1），避免 KeyError
-    以堆栈形式裸奔。
-    """
-    if not path.is_file():
-        raise ValueError(f"cli: --thresholds-from 违反 存在，期望 既有 JSONL 文件，实际 {path}")
-    source_meta_path = _meta_path(path)
-    if not source_meta_path.is_file():
-        raise ValueError(
-            f"cli: --thresholds-from 违反 同名 meta 存在，期望 {source_meta_path}，实际 缺失"
-        )
-    source_meta = storage.read_meta(source_meta_path)
-    source_records = list(storage.read_records(path))
-    source_gold = dataset.load_gold(
-        split=source_meta.split, n_contracts=source_meta.n_contracts, seed=source_meta.seed
-    )
-    missing = [record.query_id for record in source_records if record.query_id not in source_gold]
-    if missing:
-        raise ValueError(
-            "cli: --thresholds-from 违反 记录与 gold 对应，"
-            f"期望 全部 query_id 在来源 gold 中，实际 缺失 {missing[0]}"
-        )
-    return source_records, source_gold
+def _load_sample(path: Path) -> tuple[RunMeta, list[Record], dict[str, GoldLabel], str]:
+    if not path.is_file() or not _meta_path(path).is_file():
+        raise ValueError("缺少运行文件或同名 meta")
+    meta = storage.read_meta(_meta_path(path))
+    records = list(storage.read_records(path))
+    gold = dataset.load_gold(split=meta.split, n_contracts=meta.n_contracts, seed=meta.seed)
+    metrics.validate(records, gold)
+    kind = integrity.validate_sample(meta, records, set(gold))
+    return meta, records, gold, kind
 
 
 def _curve_points(
@@ -576,43 +583,21 @@ def _curve_points(
     拟合与评估分属两批数据是任务书的核心约束：阈值看着来源数据的 gold 拟合，
     应用到 --run 这批记录上统计。
     """
+    if not source_records or not records:
+        raise ValueError("拟合和评估记录均须非空")
+    metrics.validate(source_records, source_gold)
+    metrics.validate(records, gold)
+    if {r.contract_id for r in source_records} & {r.contract_id for r in records} or {
+        r.query_id for r in source_records
+    } & {r.query_id for r in records}:
+        raise ValueError("拟合与评估合同或查询重叠，拒绝曲线")
     selected = route.sweep(source_records, source_gold, review_rates=rates)
     return tuple(
         _point_on(records, gold, point.thresholds, point.target_review_rate) for point in selected
     )
 
 
-def _point_on(
-    records: Sequence[Record],
-    gold: Mapping[str, GoldLabel],
-    thresholds: Mapping[ClauseKey, float],
-    target_review_rate: float,
-) -> route.RoutingPoint:
-    """给定阈值在 records 上重算曲线点（统计口径同 route.sweep）。
-
-    route._routing_stats 是模块私有实现，这里基于公开的 route.apply_route
-    重算；「判定正确」的口径与 metrics / route 一致（0003 §4），按 T-008 的
-    先例以复制纯函数的方式实现，不触私有符号。
-    """
-    n_total = len(records)
-    n_human = n_auto = n_auto_wrong = 0
-    for record in records:
-        if (
-            record.status is Status.OK
-            and route.apply_route(record.judgment, thresholds[record.clause]) is Route.AUTO_PASS
-        ):
-            n_auto += 1
-            if gold[record.query_id].has_answer != (record.judgment.present is Presence.PRESENT):
-                n_auto_wrong += 1
-        else:
-            n_human += 1
-    return route.RoutingPoint(
-        target_review_rate=target_review_rate,
-        actual_review_rate=n_human / n_total if n_total else 0.0,
-        auto_pass_accuracy=(n_auto - n_auto_wrong) / n_auto if n_auto else None,
-        post_review_accuracy=(1.0 - n_auto_wrong / n_total if n_total else 1.0),
-        thresholds=dict(thresholds),
-    )
+_point_on = route.point_on
 
 
 def _print_curve(run_path: Path, source_path: Path, points: Sequence[route.RoutingPoint]) -> None:
@@ -620,6 +605,7 @@ def _print_curve(run_path: Path, source_path: Path, points: Sequence[route.Routi
 
     比率在显示层统一保留 2 位小数（FR-7）。
     """
+    typer.echo("目标复核率仅约束拟合组，评估实际可超出。复核后准确率假设人工全部正确。")
     typer.echo(f"曲线：阈值拟合自 {source_path.stem}，评估于 {run_path.stem}")
     typer.echo(f"{'目标复核率':>8} {'实际复核率':>8} {'自动通过准确率':>8} {'复核后准确率':>8}")
     for point in points:
@@ -627,3 +613,4 @@ def _print_curve(run_path: Path, source_path: Path, points: Sequence[route.Routi
             f"{point.target_review_rate:>8.2f} {point.actual_review_rate:>8.2f}"
             f" {_fmt_opt(point.auto_pass_accuracy):>8} {point.post_review_accuracy:>8.2f}"
         )
+        _print_counts(point)

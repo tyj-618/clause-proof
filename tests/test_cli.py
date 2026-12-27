@@ -13,7 +13,8 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from clauseproof import cli, dataset
+from clauseproof import cli, dataset, integrity, storage
+from clauseproof import judge as prompts
 from clauseproof.cli import app
 from clauseproof.config import LLMConfig
 from clauseproof.dataset import assign_split
@@ -77,7 +78,7 @@ class FakeJudge:
             raise RuntimeError(_ERROR_TEXT)
         return self.judgments[query.clause], CallMeta(
             model="glm-5.3",
-            prompt_hash=f"hash-{query.query_id}",
+            prompt_hash=prompts._prompt_hash(*prompts.build_prompt(query)),
             input_tokens=self.input_tokens,
             output_tokens=self.output_tokens,
             latency_ms=self.latency_ms,
@@ -753,10 +754,22 @@ def test_report_curve_matches_hand_computed_points(
         ClauseKey.TERMINATION_FOR_CONVENIENCE: _absent(0.85),
         ClauseKey.NOTICE_PERIOD_TO_TERMINATE_RENEWAL: _uncertain(),
     }
-    out = _run_eval(monkeypatch, tmp_path, run_judgments, run_id="curve-run")
-    _install(monkeypatch, source_judgments)
-    result = cli_runner.invoke(app, _eval_args(out, run_id="curve-src"))
-    assert result.exit_code == 0
+    _install_cuad(monkeypatch, tmp_path, n_contracts=2)
+    out = tmp_path / "out"
+    for index, (name, judgments) in enumerate(
+        [("curve-run", run_judgments), ("curve-src", source_judgments)]
+    ):
+        _install(monkeypatch, judgments)
+        args = _eval_args(out, run_id=name + "-pool")
+        args[args.index("--n-contracts") + 1] = "2"
+        assert cli_runner.invoke(app, args).exit_code == 0
+        pool = out / f"{name}-pool.jsonl"
+        rows = [r for r in read_records(pool) if r.contract_id == _dev_titles(2)[index]]
+        assert len(rows) == 6
+        meta = integrity.derived(read_meta(pool.with_suffix(".meta.json")), name, rows)
+        storage.write_meta(out / f"{name}.meta.json", meta)
+        for row in rows:
+            append_record(out / f"{name}.jsonl", row)
 
     result = cli_runner.invoke(
         app,

@@ -2,7 +2,7 @@
 
 契约见 docs/design/0002-data-model.md §8（序列化约定）、docs/design/0003-interfaces.md §8，
 函数签名以 tasks/T-005.md 为准。枚举序列化为 .value 字符串、按值还原为枚举；
-tuple → JSON 数组，None → null；confidence 保留 4 位、latency_ms 保留 1 位小数，
+tuple → JSON 数组，None → null；confidence 保留原精度、latency_ms 保留 1 位小数，
 仅在序列化时取整，内存中保持全精度。字段顺序与 dataclass 定义序一致（便于 diff）。
 append 单行写入并立即 flush，保证中断时已写内容完整可解析。
 """
@@ -10,8 +10,12 @@ append 单行写入并立即 flush，保证中断时已写内容完整可解析�
 from __future__ import annotations
 
 import json
+import os
+import re
 from collections.abc import Iterator
+from dataclasses import asdict
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from clauseproof.models import (
     ClauseKey,
@@ -29,7 +33,7 @@ def _judgment_to_json(judgment: Judgment) -> dict:
     return {
         "present": judgment.present.value,
         "quotes": list(judgment.quotes),
-        "confidence": round(judgment.confidence, 4),
+        "confidence": judgment.confidence,
         "raw_output": judgment.raw_output,
         "parse_ok": judgment.parse_ok,
     }
@@ -66,6 +70,12 @@ def _record_to_json(record: Record) -> dict:
         "cached": record.cached,
         "created_at": record.created_at,
         "error_detail": record.error_detail,
+        **({"review_reason": record.review_reason} if record.review_reason else {}),
+        **(
+            {"run_fingerprint": record.run_fingerprint}
+            if record.run_fingerprint is not None
+            else {}
+        ),
     }
 
 
@@ -118,40 +128,20 @@ def _record_from_json(data: object) -> Record:
         cached=data["cached"],
         created_at=data["created_at"],
         error_detail=data["error_detail"],
+        review_reason=data.get("review_reason"),
+        run_fingerprint=data.get("run_fingerprint"),
     )
 
 
 def _meta_to_json(meta: RunMeta) -> dict:
     """字段顺序固定为 RunMeta 定义序（0002 §8）。"""
-    return {
-        "run_id": meta.run_id,
-        "commit": meta.commit,
-        "model": meta.model,
-        "config_digest": meta.config_digest,
-        "seed": meta.seed,
-        "split": meta.split,
-        "n_contracts": meta.n_contracts,
-        "strategy": meta.strategy,
-        "started_at": meta.started_at,
-        "n_queries": meta.n_queries,
-    }
+    return {k: v for k, v in asdict(meta).items() if v is not None}
 
 
 def _meta_from_json(data: object) -> RunMeta:
     if not isinstance(data, dict):
-        raise TypeError(f"RunMeta 期望 JSON 对象，实际 {type(data).__name__}")
-    return RunMeta(
-        run_id=data["run_id"],
-        commit=data["commit"],
-        model=data["model"],
-        config_digest=data["config_digest"],
-        seed=data["seed"],
-        split=data["split"],
-        n_contracts=data["n_contracts"],
-        strategy=data["strategy"],
-        started_at=data["started_at"],
-        n_queries=data["n_queries"],
-    )
+        raise TypeError("RunMeta 期望 JSON 对象")
+    return RunMeta(**data)
 
 
 def append_record(path: Path, record: Record) -> None:
@@ -172,27 +162,40 @@ def read_records(path: Path) -> Iterator[Record]:
     RuntimeError，消息含行号。文件不存在同样抛 RuntimeError（IO 失败）。
     """
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+        # 只按物理行迭代，JSON 字符串中的 U+2028、U+2029 和 U+0085 是普通数据。
+        with path.open("r", encoding="utf-8") as fh:
+            for lineno, line in enumerate(fh, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    record = _record_from_json(json.loads(line))
+                except (ValueError, TypeError, KeyError) as exc:
+                    raise RuntimeError(
+                        f"storage: {path.name} 第 {lineno} 行 违反 合法 Record，"
+                        f"期望 一行一个合法 Record 的 JSON，实际 {exc}"
+                    ) from exc
+                yield record
+    except (OSError, UnicodeDecodeError) as exc:
         raise RuntimeError(f"storage: 读取记录失败，期望 可读的 {path}，实际 {exc}") from exc
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        if not line.strip():
-            continue
-        try:
-            record = _record_from_json(json.loads(line))
-        except (ValueError, TypeError, KeyError) as exc:
-            raise RuntimeError(
-                f"storage: {path.name} 第 {lineno} 行 违反 合法 Record，"
-                f"期望 一行一个合法 Record 的 JSON，实际 {exc}"
-            ) from exc
-        yield record
 
 
-def write_meta(path: Path, meta: RunMeta) -> None:
+def write_meta(path: Path, meta: RunMeta, *, exclusive: bool = False) -> None:
     """把 RunMeta 写为单个 JSON 对象（<run_id>.meta.json，不混进 JSONL）。"""
     line = json.dumps(_meta_to_json(meta), ensure_ascii=False, separators=(",", ":"))
     try:
-        path.write_text(line + "\n", encoding="utf-8")
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as fh:
+            tmp = Path(fh.name)
+            try:
+                fh.write(line + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+                fh.close()
+                if exclusive:
+                    os.link(tmp, path)
+                else:
+                    os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
     except OSError as exc:
         raise RuntimeError(f"storage: 写入元信息失败，期望 可写的 {path}，实际 {exc}") from exc
 
@@ -213,3 +216,29 @@ def read_meta(path: Path) -> RunMeta:
         raise RuntimeError(
             f"storage: {path.name} 违反 合法 RunMeta，期望 RunMeta 的全部字段，实际 {exc}"
         ) from exc
+
+
+def derivative_paths(source: Path, *output_ids: str) -> list[Path]:
+    """先检查整组路径，不创建文件。已有文件（含硬链接）和悬空链接一律拒绝。"""
+    if source.suffix != ".jsonl":
+        raise ValueError("源文件必须是 JSONL")
+    inputs = (source, source.with_suffix(".meta.json"))
+    if not all(p.is_file() for p in inputs) or inputs[0].samefile(inputs[1]):
+        raise ValueError("需要两个不同的输入文件")
+    paths = []
+    seen = {p.resolve() for p in inputs}
+    names = set()
+    for key in output_ids:
+        if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", key):
+            raise ValueError("非法派生文件标识")
+        path = source.with_name(key + ".jsonl")
+        for item in (path, path.with_suffix(".meta.json")):
+            if item.is_symlink() or item.exists():
+                raise FileExistsError("拒绝覆盖已有产物或链接")
+            canonical = item.resolve()
+            if canonical in seen or item.name.casefold() in names:
+                raise ValueError("派生路径重复")
+            names.add(item.name.casefold())
+            seen.add(canonical)
+        paths.append(path)
+    return paths

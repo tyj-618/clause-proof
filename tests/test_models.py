@@ -197,6 +197,8 @@ def test_field_order_matches_contract() -> None:
         "cached",
         "created_at",
         "error_detail",
+        "review_reason",
+        "run_fingerprint",
     ]
     assert [f.name for f in fields(GoldSpan)] == ["start", "end", "text"]
     assert [f.name for f in fields(GoldLabel)] == ["query_id", "has_answer", "spans"]
@@ -211,6 +213,13 @@ def test_field_order_matches_contract() -> None:
         "strategy",
         "started_at",
         "n_queries",
+        "fingerprint",
+        "policy",
+        "parent_run_id",
+        "subset_digest",
+        "actual_queries",
+        "actual_contracts",
+        "origin_fingerprint",
     ]
 
 

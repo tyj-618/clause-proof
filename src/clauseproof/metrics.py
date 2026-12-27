@@ -114,7 +114,7 @@ def compute(
     - iou_threshold 本期不参与主指标计算，仅透传到 Report 备后续诊断口径使用
     - split 无法从 Record/GoldLabel 推出，由调用方从 RunMeta 传入，缺省为空串
     """
-    _validate(records, gold)
+    validate(records, gold)
     grouped: dict[ClauseKey, list[Record]] = {clause: [] for clause in ClauseKey}
     for record in records:
         grouped[record.clause].append(record)
@@ -164,7 +164,7 @@ def compute(
     )
 
 
-def _validate(records: Sequence[Record], gold: Mapping[str, GoldLabel]) -> None:
+def validate(records: Sequence[Record], gold: Mapping[str, GoldLabel]) -> None:
     """query_id 唯一、且全部在 gold 中（tasks/T-007.md「数据异常」）。"""
     counts = Counter(record.query_id for record in records)
     duplicates = {query_id: count for query_id, count in counts.items() if count > 1}
@@ -177,6 +177,13 @@ def _validate(records: Sequence[Record], gold: Mapping[str, GoldLabel]) -> None:
             "metrics: records.query_id 违反 必须存在于 gold，"
             f"期望 gold 覆盖全部 query_id，实际 缺失 {missing[0]}"
         )
+
+    for r in records:
+        if (
+            r.query_id != f"{r.contract_id}::{r.clause.name}"
+            or gold[r.query_id].query_id != r.query_id
+        ):
+            raise ValueError("query_id 与合同、条款或 gold 身份不符")
 
 
 def _clause_metrics(
@@ -292,10 +299,14 @@ def _citation_metrics(
     n_valid_spans = 0
     n_exact_spans = 0
     for record in records:
-        valid_ranges = [(span.start, span.end) for span in record.spans if span.valid]
+        valid_ranges = [
+            (span.start, span.end) for span in record.spans if span.valid and span.quote.strip()
+        ]
         n_spans += len(record.spans)
         n_valid_spans += len(valid_ranges)
-        n_exact_spans += sum(1 for span in record.spans if span.matched == "exact")
+        n_exact_spans += sum(
+            1 for span in record.spans if span.matched == "exact" and span.quote.strip()
+        )
         for gold_span in gold[record.query_id].spans:
             ious.append(
                 max(

@@ -101,10 +101,9 @@ def sample_meta() -> RunMeta:
 
 
 def _rounded(record: Record) -> Record:
-    """按序列化取整规则（confidence 4 位、latency_ms 1 位）得到的期望对象。"""
+    """按序列化取整规则（confidence 原精度、latency_ms 1 位）得到的期望对象。"""
     return replace(
         record,
-        judgment=replace(record.judgment, confidence=round(record.judgment.confidence, 4)),
         latency_ms=round(record.latency_ms, 1),
     )
 
@@ -289,3 +288,27 @@ def test_created_at_format_is_iso8601_utc(tmp_path: Path) -> None:
     append_record(path, ok_record())
     data = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", data["created_at"])
+
+
+def test_d01_physical_lines(tmp_path: Path) -> None:
+    path = tmp_path / "records.jsonl"
+    expected = []
+    for i, sep in enumerate(("\u2028", "\u2029", "\u0085")):
+        text = f"中文{sep}片段\n换行\t制表"
+        base = ok_record()
+        row = replace(
+            base,
+            query_id=f"C{i}::GOVERNING_LAW",
+            contract_id=f"C{i}",
+            latency_ms=1.5,
+            judgment=replace(base.judgment, quotes=(text,), raw_output=f"原始{sep}输出"),
+            spans=(Span(text, 0, len(text), True, 1, "exact"),),
+        )
+        append_record(path, row)
+        expected.append(row)
+    assert list(read_records(path)) == expected
+    lines = path.read_bytes().split(b"\n")
+    for bad in (b"{", b"[]"):
+        path.write_bytes(b"\n".join([lines[0], b"  ", lines[1], bad, lines[2]]))
+        with pytest.raises(RuntimeError, match="第 4 行"):
+            list(read_records(path))
