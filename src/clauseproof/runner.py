@@ -11,24 +11,22 @@ CONTEXT_OVERFLOW 的判定不在本任务范围：当前端点上下文 1M，最
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+from clauseproof import integrity, route
 from clauseproof.judge import CallMeta, Judge
 from clauseproof.locate import locate
 from clauseproof.models import (
     ClauseKey,
     Judgment,
-    Presence,
     Query,
     Record,
     RunMeta,
     Span,
     Status,
 )
-from clauseproof.route import apply_route
-from clauseproof.storage import append_record, read_records, write_meta
+from clauseproof.storage import append_record, write_meta
 
 # judge 抛错时未发生成功调用，实际 prompt 的哈希不可得；与 0002 §8 的 commit="unknown" 先例一致
 _UNKNOWN_PROMPT_HASH = "unknown"
@@ -43,6 +41,7 @@ def _failed_record(run_meta: RunMeta, query: Query, error_detail: str) -> Record
     """LLM_ERROR 记录：无半成品结果（0002 §4），计量字段为零。"""
     return Record(
         run_id=run_meta.run_id,
+        run_fingerprint=run_meta.fingerprint,
         query_id=query.query_id,
         contract_id=query.contract_id,
         clause=query.clause,
@@ -63,16 +62,8 @@ def _failed_record(run_meta: RunMeta, query: Query, error_detail: str) -> Record
 
 
 def downgrade_unverifiable(judgment: Judgment, spans: Sequence[Span]) -> Judgment:
-    """FR-2 降级：判定为「有」但全部引用定位失败时改为「模糊」。
-
-    quotes 原样保留（失效率统计需要；Judgment 允许 UNCERTAIN 携带 quotes），
-    只改 present。降级后的判定经 apply_route 必然转人工（UNCERTAIN 恒转人工）。
-    PRESENT 蕴含 quotes 非空（0002 §7），故 spans 非空；非 PRESENT 或存在任一
-    有效引用时原样返回。
-    """
-    if judgment.present is Presence.PRESENT and spans and all(not span.valid for span in spans):
-        return replace(judgment, present=Presence.UNCERTAIN)
-    return judgment
+    """保留旧调用接口，实际证据策略位于 route.decide。"""
+    return route.decide(judgment, spans, 0)[0]
 
 
 def _ok_record(
@@ -88,16 +79,18 @@ def _ok_record(
     路由在降级后的判定上计算。
     """
     spans = locate(judgment.quotes, query.contract_text)
-    judgment = downgrade_unverifiable(judgment, spans)
+    judgment, result, reason = route.decide(judgment, spans, threshold)
     return Record(
         run_id=run_meta.run_id,
+        run_fingerprint=run_meta.fingerprint,
         query_id=query.query_id,
         contract_id=query.contract_id,
         clause=query.clause,
         status=Status.OK,
         judgment=judgment,
         spans=spans,
-        route=apply_route(judgment, threshold),
+        route=result,
+        review_reason=reason,
         model=call.model,
         commit=run_meta.commit,
         prompt_hash=call.prompt_hash,
@@ -123,8 +116,7 @@ def run(
     """批量执行并落盘，返回 JSONL 路径。
 
     - thresholds：分条款类别的置信度阈值。键必须覆盖全部 ClauseKey（缺失在启动前
-      抛 ValueError，不产生任何记录）；值的取值范围 [0.0, 1.0] 由 route.apply_route
-      校验，本函数不重复校验
+      抛 ValueError，不产生任何记录）；阈值和身份在写入前校验
     - 产出 out_dir/{run_id}.jsonl 与 out_dir/{run_id}.meta.json
     - resume=True：跳过文件中已存在的 query_id，不重复调用 judge
     - resume=False：清空同名 JSONL 重新开始
@@ -138,17 +130,17 @@ def run(
             "runner: thresholds 违反 必须覆盖全部条款类别，"
             f"期望 6 个键，实际 缺失 {', '.join(missing)}"
         )
+    run_meta = integrity.identify(run_meta, queries, thresholds)
     out_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = out_dir / f"{run_meta.run_id}.jsonl"
     meta_path = out_dir / f"{run_meta.run_id}.meta.json"
-    if resume and jsonl_path.exists():
-        existing = list(read_records(jsonl_path))
+    if resume and (jsonl_path.exists() or meta_path.exists()):
+        done_ids = integrity.resume_ids(jsonl_path, meta_path, run_meta, queries)
     else:
         if not resume:
             jsonl_path.unlink(missing_ok=True)
-        existing = []
-    done_ids = {record.query_id for record in existing}
-    write_meta(meta_path, run_meta)
+        done_ids = set()
+        write_meta(meta_path, run_meta)
 
     consecutive_failures = 0
     written = 0
@@ -165,10 +157,12 @@ def run(
                 raise RuntimeError(
                     f"runner: 连续失败 {consecutive_failures} 条，达到熔断阈值"
                     f" max_consecutive_failures={max_consecutive_failures}，已停止；"
-                    f"文件中已有 {len(existing) + written} 条记录（{jsonl_path}），"
+                    f"文件中已有 {len(done_ids) + written} 条记录（{jsonl_path}），"
                     "resume=True 可从断点续跑"
                 ) from exc
             continue
+        if call.model != run_meta.model:
+            raise ValueError("调用模型与运行定义不符")
         append_record(
             jsonl_path, _ok_record(run_meta, query, judgment, call, thresholds[query.clause])
         )

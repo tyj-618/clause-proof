@@ -141,6 +141,9 @@ def parse_response(text: str) -> Judgment:
         return fallback
     if present is Presence.PRESENT and not quotes:
         return fallback
+    # 保留空白项及原始输出。混合证据等待定位后统一裁决。
+    if present is Presence.PRESENT and not any(q.strip() for q in quotes):
+        present = Presence.UNCERTAIN
     return Judgment(
         present=present,
         quotes=quotes,

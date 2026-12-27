@@ -21,7 +21,7 @@ def locate(quotes: Sequence[str], text: str) -> tuple[Span, ...]:
     """每个 quote 产出一个 Span，顺序与输入一一对应。
 
     - 前置：text 非空，违反抛 ValueError
-    - 空字符串 quote → valid=False、occurrences=0、matched="none"，不抛错
+    - 空或纯空白 quote → valid=False、occurrences=0、matched="none"，不抛错
       （模型可能输出空引用，属可统计的失败，不应中断运行）
     - 第 1 层：occurrences = text.count(quote)；出现 ≥ 1 次取首次出现为区间，
       matched="exact"
@@ -36,7 +36,7 @@ def locate(quotes: Sequence[str], text: str) -> tuple[Span, ...]:
     spans: list[Span] = []
     normalized: tuple[str, tuple[int, ...]] | None = None
     for quote in quotes:
-        if not quote:
+        if not quote.strip():
             spans.append(
                 Span(quote=quote, start=None, end=None, valid=False, occurrences=0, matched="none")
             )

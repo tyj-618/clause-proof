@@ -182,6 +182,8 @@ class Record:
     cached: bool
     created_at: str
     error_detail: str | None
+    review_reason: str | None = None
+    run_fingerprint: str | None = None  # 原始模型运行，派生时不变
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -265,6 +267,13 @@ class RunMeta:
     strategy: str  # 抽样策略名，如 "length_stratified"
     started_at: str
     n_queries: int
+    fingerprint: str | None = None
+    policy: str | None = None
+    parent_run_id: str | None = None
+    subset_digest: str | None = None
+    actual_queries: int | None = None
+    actual_contracts: int | None = None
+    origin_fingerprint: str | None = None  # 派生数据保留的原始运行指纹
 
     def __post_init__(self) -> None:
         if not 0 <= self.seed < _SEED_MAX:

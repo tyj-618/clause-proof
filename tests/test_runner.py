@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from clauseproof import judge as prompts
 from clauseproof.judge import CallMeta
 from clauseproof.models import (
     ClauseKey,
@@ -54,6 +56,7 @@ class FakeJudge:
         self.fail_ids = fail_ids
         self.judgment = judgment
         self.calls: list[str] = []
+        self.returned_hashes: dict[str, str] = {}
 
     def judge(self, query: Query) -> tuple[Judgment, CallMeta]:
         self.calls.append(query.query_id)
@@ -61,12 +64,13 @@ class FakeJudge:
             raise RuntimeError(_ERROR_TEXT)
         meta = CallMeta(
             model="fake-model",
-            prompt_hash=f"hash-{query.query_id}",
+            prompt_hash=prompts._prompt_hash(*prompts.build_prompt(query)),
             input_tokens=100,
             output_tokens=20,
             latency_ms=3.5,
             cached=False,
         )
+        self.returned_hashes[query.query_id] = meta.prompt_hash
         return self.judgment, meta
 
 
@@ -90,7 +94,7 @@ def make_meta(n_queries: int) -> RunMeta:
         config_digest="digest",
         seed=42,
         split="dev",
-        n_contracts=1,
+        n_contracts=n_queries,
         strategy="test",
         started_at="2026-10-27T00:00:00Z",
         n_queries=n_queries,
@@ -111,7 +115,9 @@ def _run(
     return run(
         queries=queries,
         judge=judge,
-        run_meta=make_meta(len(queries)),
+        run_meta=replace(
+            make_meta(len(queries)), n_contracts=len({q.contract_id for q in queries})
+        ),
         thresholds=thresholds,
         out_dir=tmp_path,
         resume=resume,
@@ -127,17 +133,19 @@ def test_produces_n_records_and_both_files(tmp_path: Path) -> None:
     assert len(records) == len(queries) == 3
     meta_path = tmp_path / "t-run.meta.json"
     assert meta_path.is_file()
-    assert read_meta(meta_path) == make_meta(3)
+    _assert_registered(meta_path)
 
 
 def test_record_carries_run_meta_and_call_meta_fields(tmp_path: Path) -> None:
     queries = make_queries(2)
-    path = _run(tmp_path, queries=queries, judge=FakeJudge())
+    fake = FakeJudge()
+    path = _run(tmp_path, queries=queries, judge=fake)
     for record in read_records(path):
         assert record.run_id == "t-run"
         assert record.model == "fake-model"  # 来自 CallMeta
         assert record.commit == "deadbeef"  # 来自 RunMeta
-        assert record.prompt_hash == f"hash-{record.query_id}"  # 来自 CallMeta
+        assert record.prompt_hash == fake.returned_hashes[record.query_id]
+        assert re.fullmatch("[a-f0-9]{64}", record.prompt_hash)
         assert _CREATED_AT_RE.fullmatch(record.created_at)
         assert record.input_tokens == 100
         assert record.output_tokens == 20
@@ -163,7 +171,10 @@ def test_every_quote_located_spans_match_quotes(tmp_path: Path) -> None:
 def test_route_computed_by_apply_route(tmp_path: Path, threshold: float, expected: Route) -> None:
     queries = make_queries(1)
     path = _run(
-        tmp_path, queries=queries, judge=FakeJudge(), thresholds={c: threshold for c in ClauseKey}
+        tmp_path,
+        queries=queries,
+        judge=FakeJudge(judgment=replace(_FIXED_JUDGMENT, quotes=("Alpha Corp",))),
+        thresholds={c: threshold for c in ClauseKey},
     )
     (record,) = read_records(path)
     assert record.route is expected
@@ -209,7 +220,12 @@ def test_per_clause_thresholds_drive_route_independently(tmp_path: Path) -> None
     thresholds = dict.fromkeys(ClauseKey, 0.5)
     thresholds[ClauseKey.GOVERNING_LAW] = 0.99
     thresholds[ClauseKey.CAP_ON_LIABILITY] = 0.1
-    path = _run(tmp_path, queries=queries, judge=FakeJudge(), thresholds=thresholds)
+    path = _run(
+        tmp_path,
+        queries=queries,
+        judge=FakeJudge(judgment=replace(_FIXED_JUDGMENT, quotes=("Alpha Corp",))),
+        thresholds=thresholds,
+    )
     by_clause = {record.clause: record for record in read_records(path)}
     assert by_clause[ClauseKey.GOVERNING_LAW].route is Route.TO_HUMAN
     assert by_clause[ClauseKey.CAP_ON_LIABILITY].route is Route.AUTO_PASS
@@ -285,12 +301,9 @@ def test_circuit_breaker_after_reset_needs_full_streak(tmp_path: Path) -> None:
 def test_resume_skips_existing_query_ids(tmp_path: Path) -> None:
     queries = make_queries(5)
     jsonl_path = tmp_path / "t-run.jsonl"
-    # 预写前两条（模拟上次运行中断）
-    for i in range(2):
-        append_record(
-            jsonl_path,
-            _ok_record_for(f"C{i}::GOVERNING_LAW"),
-        )
+    # 先生成合法身份，再模拟仅写完前两条
+    _run(tmp_path, queries=queries, judge=FakeJudge())
+    jsonl_path.write_bytes(b"".join(jsonl_path.read_bytes().splitlines(keepends=True)[:2]))
     judge = FakeJudge()
     path = _run(tmp_path, queries=queries, judge=judge, resume=True)
     assert path == jsonl_path
@@ -330,7 +343,14 @@ def test_meta_written_before_processing(tmp_path: Path) -> None:
     judge = FakeJudge(fail_ids=frozenset(f"C{i}::GOVERNING_LAW" for i in range(3)))
     with pytest.raises(RuntimeError):
         _run(tmp_path, queries=queries, judge=judge, max_failures=1)
-    assert read_meta(tmp_path / "t-run.meta.json") == make_meta(3)
+    _assert_registered(tmp_path / "t-run.meta.json")
+
+
+def _assert_registered(path: Path) -> None:
+    meta = read_meta(path)
+    assert re.fullmatch("[0-9a-f]{64}", meta.fingerprint)
+    assert meta.policy == "cp-r01-v1"
+    assert replace(meta, fingerprint=None, policy=None) == make_meta(3)
 
 
 # ---------- FR-2 降级（T-014） ----------
@@ -426,11 +446,12 @@ def test_downgraded_record_routes_to_human_at_any_threshold(
 
 
 def test_partial_valid_spans_do_not_downgrade(tmp_path: Path) -> None:
-    # _FIXED_JUDGMENT：一条引用可定位、一条不可 → 保持 PRESENT，路由按阈值
+    # _FIXED_JUDGMENT：一条引用可定位、一条不可 → 保持 PRESENT，证据强制复核
     path = _run(tmp_path, queries=make_queries(1), judge=FakeJudge())
     (record,) = read_records(path)
     assert record.judgment.present is Presence.PRESENT
-    assert record.route is Route.AUTO_PASS  # confidence 0.9 >= 阈值 0.8
+    assert record.route is Route.TO_HUMAN
+    assert record.review_reason == "mixed_invalid"
 
 
 def _ok_record_for(query_id: str):

@@ -1,13 +1,27 @@
 # ClauseProof
 
-> 合同条款审阅 Agent：在固定人工复核预算下，把审阅准确率推到最高。
+> 合同条款审阅 Agent：基于开发集拟合分类别阈值，评估不同目标复核率下的自动通过准确率及实际复核开销。
 
 给一份合同 + 一份审阅清单，逐条输出：判定、**原文引用（字符级区间）**、置信度、是否转人工。
 每条结论都能回原文逐字校验 —— 这让「可审计」从口号变成可自动打分的指标。
 
 数据基础：[CUAD v1](https://huggingface.co/datasets/theatticusproject/cuad)（510 份真实英文合同，13,823 条 span 标注）。
 
-## 结果
+## CP-R01 评测口径
+
+`recorded` 展示原始路由，`replay` 按 cp-r01-v1 和阈值 0.8 离线重放。下表保留 M1 历史结果。
+重放后，3 条混合证据中新增 1 条转人工，自动通过 262 条，错误 14 条，自动准确率 94.6565%，复核 38/300。没有重新调用模型。
+
+```bash
+clauseproof report --run results/m1-eval.jsonl --curve --thresholds-from results/m1-fit.jsonl
+```
+
+本地需有 CUAD 才能重建 gold。拟合和评估合同必须互斥。
+target_review_rate 只约束拟合组，actual_review_rate 由评估组实际路由决定，可能高于目标。
+贪心只比较预算内能减少错误的升档，不保证全局最优。复核后准确率假设人工全部正确。
+详见[运行身份、派生文件与回放规则](docs/experiments/cp-r01-evaluation-integrity.md)。
+
+## 历史结果
 
 M1 基线（模型 glm-5.3，openai 协议 / reasoning_effort=low，2026-10-29）：
 
@@ -59,7 +73,7 @@ clauseproof report --run results/m1-baseline-dev.spans-v3.jsonl
 ```
 
 `[21927:22102]` 是引用在合同全文中的字符区间，可用它把结论逐字回验。
-当引用无法在原文定位时，该条会被强制转人工 —— 系统不假装自己找到了证据。
+判有时，部分引用无效则保留判定并强制复核，全部无效则降为模糊。纯空白引用无效。
 
 ## 快速开始
 
@@ -67,7 +81,7 @@ clauseproof report --run results/m1-baseline-dev.spans-v3.jsonl
 
 ```bash
 make install        # 安装依赖
-make check          # lint + 458 个测试，提交前必须通过
+make check          # 静态检查和默认离线测试
 ```
 
 **看结果（不需要 API key）**
@@ -106,7 +120,7 @@ Anti-Assignment / Termination For Convenience / Notice Period To Terminate Renew
   （CUAD 原文含连续空格），根因在定位层而非模型。改为三层匹配后有效率 96.0%，
   修复零 API 成本（离线重算）。详见[实验记录](docs/experiments/2026-10-28-m1-baseline.md)。
 - **被支配曲线的修复**：路由阈值的贪心算法曾产出「复核率更高但准确率更低」的解。
-  定位为「零收益升档」，修复后拟合侧曲线在 0.355 复核率处达到 100% 并平台化。
+  定位为「零收益升档」，当时拟合侧曲线在 0.355 复核率处达到 100% 并平台化。
 
 ## 状态
 
@@ -119,7 +133,7 @@ Anti-Assignment / Termination For Convenience / Notice Period To Terminate Renew
 | P4 实现 | ✅ | T-001~T-011：数据模型、模型调用、判定器、数据加载、落盘、协议切换、指标、路由、CLI、引用定位修复 |
 | P5 交付 | ✅ | T-012 / T-013：结果与限制（本文件）、工程心得、实验记录、M4 曲线、路由贪心修复 |
 
-**当前进度**：代码、实验与交付物均已完成（458 个测试通过，12 个模块）。
+**当前进度**：以上 P0–P5 为历史状态，CP-R01 变更待独立审查。
 报告集留出验证尚未运行，配额保留。
 
 ## 文档
