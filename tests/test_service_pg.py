@@ -66,11 +66,13 @@ def test_migration(db):
             names = set(sa.inspect(conn).get_table_names())
             print("downgrade" if down else "upgrade", sorted(names))
             assert names == (
-                {"alembic_version"} if down else {"review_jobs", "review_items", "alembic_version"}
+                {"alembic_version"}
+                if down
+                else {"review_jobs", "review_items", "review_operations", "alembic_version"}
             )
         assert (
             conn.exec_driver_sql("select version_num from alembic_version").scalar_one()
-            == "r03_jobs"
+            == "r04_human_review"
         )
 
 

@@ -10,12 +10,13 @@ from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import defer, sessionmaker
 
 from clauseproof.models import ClauseKey
+from clauseproof.service import resolution
 from clauseproof.service.db import Item, Job, Sessions, engine
 
 ROOT = "/api/v1/review-jobs"
@@ -54,6 +55,8 @@ class Progress(Receipt):
     success_items: int
     failed_items: int
     max_reviews: int
+    effective_max_reviews: int
+    review_version: int
     updated_at: datetime
     finished_at: datetime | None
     error_code: str | None
@@ -115,11 +118,47 @@ def submit(db: Sessions, body: Submission, key: str, response: Response) -> Rece
         )
 
 
-def read(db: Sessions, job_id: UUID, results: bool) -> Progress:
+def poll(db: Sessions, job_id: UUID) -> Progress:
+    count = func.count(Item.clause)
+    ok = count.filter(Item.status == "SUCCEEDED")
+    failed = count.filter(Item.status == "FAILED")
+    stmt = (
+        select(
+            Job.id.label("job_id"),
+            Job.status,
+            Job.title,
+            Job.max_reviews,
+            func.coalesce(Job.adjusted_budget, Job.max_reviews).label("effective_max_reviews"),
+            Job.review_version,
+            Job.created_at,
+            Job.updated_at,
+            Job.finished_at,
+            Job.error_code,
+            count.label("total_items"),
+            ok.label("success_items"),
+            failed.label("failed_items"),
+            (ok + failed).label("completed_items"),
+        )
+        .outerjoin(Item)
+        .where(Job.id == job_id)
+        .group_by(Job.id)
+    )
+    with db() as session:
+        row = session.execute(stmt).mappings().one_or_none()
+        if row is None:
+            raise HTTPException(404, "Job not found")
+        return Progress(**row)
+
+
+def read(db: Sessions, job_id: UUID) -> Results:
     # One statement snapshot even if a worker commits during this request.
     with db() as session:
         rows = session.execute(
-            select(Job, Item).join(Item).where(Job.id == job_id).order_by(Item.clause)
+            select(Job, Item)
+            .options(defer(Job.contract_text))
+            .join(Item)
+            .where(Job.id == job_id)
+            .order_by(Item.clause)
         ).all()
         if not rows:
             raise HTTPException(404, "Job not found")
@@ -135,13 +174,13 @@ def read(db: Sessions, job_id: UUID, results: bool) -> Progress:
             success_items=ok,
             failed_items=failed,
             max_reviews=job.max_reviews,
+            effective_max_reviews=job.effective_max_reviews,
+            review_version=job.review_version,
             created_at=job.created_at,
             updated_at=job.updated_at,
             finished_at=job.finished_at,
             error_code=job.error_code,
         )
-        if not results:
-            return progress
         if job.status in ("QUEUED", "RUNNING"):
             raise HTTPException(409, "Results not ready")
         return Results(
@@ -191,10 +230,41 @@ def create_app(db: Sessions | None = None) -> FastAPI:
 
     @app.get(ROOT + "/{job_id}")
     def progress(job_id: UUID) -> Progress:
-        return read(db, job_id, False)
+        return poll(db, job_id)
 
     @app.get(ROOT + "/{job_id}/results", response_model=Results)
     def results(job_id: UUID) -> Progress:
-        return read(db, job_id, True)
+        return read(db, job_id)
+
+    @app.get(ROOT + "/{job_id}/review")
+    def workspace(job_id: UUID) -> dict:
+        return resolution.view(db, job_id, final=False)
+
+    @app.get(ROOT + "/{job_id}/final-report")
+    def final_report(job_id: UUID) -> dict:
+        return resolution.view(db, job_id, final=True)
+
+    @app.post(ROOT + "/{job_id}/budget-adjustments")
+    def adjust(
+        job_id: UUID,
+        body: resolution.Adjustment,
+        response: Response,
+        idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
+    ) -> dict:
+        result, replay = resolution.write(db, job_id, idempotency_key, body)
+        response.headers["Idempotency-Replayed"] = str(replay).lower()
+        return result
+
+    @app.post(ROOT + "/{job_id}/items/{clause}/resolution")
+    def resolve(
+        job_id: UUID,
+        clause: str,
+        body: resolution.Decision,
+        response: Response,
+        idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
+    ) -> dict:
+        result, replay = resolution.write(db, job_id, idempotency_key, body, clause)
+        response.headers["Idempotency-Replayed"] = str(replay).lower()
+        return result
 
     return app

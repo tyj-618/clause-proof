@@ -91,25 +91,38 @@ def record(item: Item) -> Record:
     )
 
 
-def assign(job: Job, items: list[Item]) -> None:
+def allocation(job: Job, items: list[Item]) -> tuple[dict, dict]:
+    """Return the summary and expected route/reason pair by clause without writing."""
     if {i.clause for i in items} != {c.name for c in ClauseKey} or any(
         i.status == "PENDING" for i in items
     ):
         raise ValueError("incomplete batch")
     rows = [record(i) for i in items]
     plan = budget.plan_review(
-        rows, budget.ReviewBudget(job.max_reviews), strategy=budget.Strategy.CONFIDENCE, seed=42
+        rows,
+        budget.ReviewBudget(job.effective_max_reviews),
+        strategy=budget.Strategy.CONFIDENCE,
+        seed=42,
     )
     human = {t.query_id: t.reason for t in plan.mandatory + plan.extra}
-    for item, row in zip(items, rows, strict=True):
-        item.review_reason = human.get(row.query_id)
-        if not plan.shortfall:
-            item.review_route = (Route.TO_HUMAN if item.review_reason else Route.AUTO_PASS).value
-    job.status = "BUDGET_INFEASIBLE" if plan.shortfall else "PLANNED"
-    job.result_summary = dict(
+    routes = {}
+    for row in rows:
+        reason = human.get(row.query_id)
+        choice = Route.TO_HUMAN if reason else Route.AUTO_PASS
+        routes[row.clause.name] = (None if plan.shortfall else choice.value, reason)
+    summary = dict(
         mandatory=len(plan.mandatory),
         extra=len(plan.extra),
         human=None if plan.shortfall else len(human),
         auto=None if plan.shortfall else len(plan.auto_ids),
         shortfall=plan.shortfall,
     )
+    return summary, routes
+
+
+def assign(job: Job, items: list[Item]) -> None:
+    summary, routes = allocation(job, items)
+    for item in items:
+        item.review_route, item.review_reason = routes[item.clause]
+    job.status = "BUDGET_INFEASIBLE" if summary["shortfall"] else "PLANNED"
+    job.result_summary = summary
