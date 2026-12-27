@@ -50,6 +50,9 @@ class Job(Base):
     title: Mapped[str] = mapped_column(sa.String(200))
     contract_text: Mapped[str]
     max_reviews: Mapped[int]
+    review_version: Mapped[int] = mapped_column(server_default="0")
+    adjusted_budget: Mapped[int | None]
+
     status: Mapped[str] = mapped_column(server_default="QUEUED")
     lease_owner: Mapped[str | None]
     lease_until: Mapped[datetime | None]
@@ -60,6 +63,10 @@ class Job(Base):
     created_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())
     updated_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())
     finished_at: Mapped[datetime | None]
+
+    @property
+    def effective_max_reviews(self) -> int:
+        return self.max_reviews if self.adjusted_budget is None else self.adjusted_budget
 
 
 class Item(Base):
@@ -73,3 +80,28 @@ class Item(Base):
     review_reason: Mapped[str | None]
     error_code: Mapped[str | None]
     completed_at: Mapped[datetime | None]
+
+
+class Operation(Base):
+    """One immutable receipt per successful write, including the business decision."""
+
+    __tablename__ = "review_operations"
+    __table_args__ = (
+        sa.ForeignKeyConstraint(
+            ["job_id", "clause"], ["review_items.job_id", "review_items.clause"]
+        ),
+        sa.UniqueConstraint("job_id", "version"),
+        sa.UniqueConstraint("job_id", "clause"),
+    )
+    job_id: Mapped[UUID] = mapped_column(sa.ForeignKey("review_jobs.id"), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(sa.String(128), primary_key=True)
+    request_hash: Mapped[str] = mapped_column(sa.String(64))
+    version: Mapped[int]
+    created_at: Mapped[datetime] = mapped_column(server_default=sa.func.clock_timestamp())
+    action: Mapped[str]
+    clause: Mapped[str | None]
+    final_present: Mapped[str | None]
+    evidence: Mapped[list[dict]] = mapped_column(JSONB)
+    note: Mapped[str | None] = mapped_column(sa.String(2000))
+    old_budget: Mapped[int | None]
+    new_budget: Mapped[int | None]
