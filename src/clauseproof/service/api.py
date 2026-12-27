@@ -1,0 +1,200 @@
+"""Local-only synchronous HTTP interface. Run uvicorn with --factory."""
+
+import hashlib
+import json
+from datetime import datetime
+from typing import Annotated, Literal
+from uuid import UUID
+
+from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import sessionmaker
+
+from clauseproof.models import ClauseKey
+from clauseproof.service.db import Item, Job, Sessions, engine
+
+ROOT = "/api/v1/review-jobs"
+
+
+class Submission(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=200)
+    contract_text: str = Field(min_length=1, max_length=100_000)
+    max_reviews: StrictInt = Field(ge=0, le=6)
+
+    @field_validator("title", "contract_text")
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        if not value.strip() or "\x00" in value:
+            raise ValueError("invalid text")
+        value.encode("utf8")
+        return value
+
+    def digest(self) -> str:
+        raw = json.dumps(self.model_dump(), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode()).hexdigest()
+
+
+class Receipt(BaseModel):
+    job_id: UUID
+    status: str
+    total_items: int
+    created_at: datetime
+    judge_mode: Literal["mock"] = "mock"
+
+
+class Progress(Receipt):
+    title: str
+    completed_items: int
+    success_items: int
+    failed_items: int
+    max_reviews: int
+    updated_at: datetime
+    finished_at: datetime | None
+    error_code: str | None
+
+
+class Evidence(BaseModel):
+    quote: str
+    start: int | None
+    end: int | None
+    valid: bool
+    matched: str
+    occurrences: int
+
+
+class Outcome(BaseModel):
+    clause: str
+    status: str
+    present: str | None = None
+    confidence: float | None = None
+    spans: list[Evidence] = Field(default_factory=list)
+    initial_route: str | None = None
+    initial_reason: str | None = None
+    review_route: str | None
+    review_reason: str | None
+    error_code: str | None
+
+
+class Summary(BaseModel):
+    mandatory: int
+    extra: int
+    human: int | None
+    auto: int | None
+    shortfall: int
+
+
+class Results(Progress):
+    summary: Summary | None
+    items: list[Outcome]
+
+
+def submit(db: Sessions, body: Submission, key: str, response: Response) -> Receipt:
+    digest = body.digest()
+    with db.begin() as session:
+        stmt = insert(Job).values(**body.model_dump(), request_hash=digest, idempotency_key=key)
+        job = session.scalar(
+            stmt.on_conflict_do_nothing(index_elements=[Job.idempotency_key]).returning(Job)
+        )
+        replay = job is None
+        if replay:
+            job = session.scalar(select(Job).where(Job.idempotency_key == key))
+            if job.request_hash != digest:
+                raise HTTPException(409, "Key already used for another request")
+        else:
+            session.add_all(Item(job_id=job.id, clause=c.name) for c in ClauseKey)
+        response.headers["Location"] = f"{ROOT}/{job.id}"
+        response.headers["Idempotency-Replayed"] = str(replay).lower()
+        return Receipt(
+            job_id=job.id, status=job.status, total_items=len(ClauseKey), created_at=job.created_at
+        )
+
+
+def read(db: Sessions, job_id: UUID, results: bool) -> Progress:
+    # One statement snapshot even if a worker commits during this request.
+    with db() as session:
+        rows = session.execute(
+            select(Job, Item).join(Item).where(Job.id == job_id).order_by(Item.clause)
+        ).all()
+        if not rows:
+            raise HTTPException(404, "Job not found")
+        job = rows[0][0]
+        ok = sum(i.status == "SUCCEEDED" for _, i in rows)
+        failed = sum(i.status == "FAILED" for _, i in rows)
+        progress = Progress(
+            job_id=job.id,
+            status=job.status,
+            title=job.title,
+            total_items=len(rows),
+            completed_items=ok + failed,
+            success_items=ok,
+            failed_items=failed,
+            max_reviews=job.max_reviews,
+            created_at=job.created_at,
+            updated_at=job.updated_at,
+            finished_at=job.finished_at,
+            error_code=job.error_code,
+        )
+        if not results:
+            return progress
+        if job.status in ("QUEUED", "RUNNING"):
+            raise HTTPException(409, "Results not ready")
+        return Results(
+            **progress.model_dump(),
+            summary=job.result_summary,
+            items=[
+                Outcome(
+                    clause=i.clause,
+                    status=i.status,
+                    review_route=i.review_route,
+                    review_reason=i.review_reason,
+                    error_code=i.error_code,
+                    **(i.judgment or {}),
+                )
+                for _, i in rows
+            ],
+        )
+
+
+def create_app(db: Sessions | None = None) -> FastAPI:
+    db = db or sessionmaker(engine())
+    app = FastAPI(title="ClauseProof · local mock")
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request, exc):
+        return JSONResponse(status_code=422, content={"detail": "Invalid request"})
+
+    @app.exception_handler(SQLAlchemyError)
+    async def unavailable(request, exc):
+        return JSONResponse(status_code=503, content={"detail": "Database unavailable"})
+
+    @app.get("/health")
+    def health() -> dict:
+        with db() as session:
+            session.execute(select(Job.id, Item.clause).join(Item).limit(1))
+        return {"status": "ok", "database": "ok", "judge_mode": "mock"}
+
+    @app.post(ROOT, status_code=202)
+    def create(
+        body: Submission,
+        response: Response,
+        idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
+    ) -> Receipt:
+        if not idempotency_key.strip() or "\x00" in idempotency_key:
+            raise HTTPException(422, "Invalid key")
+        return submit(db, body, idempotency_key, response)
+
+    @app.get(ROOT + "/{job_id}")
+    def progress(job_id: UUID) -> Progress:
+        return read(db, job_id, False)
+
+    @app.get(ROOT + "/{job_id}/results", response_model=Results)
+    def results(job_id: UUID) -> Progress:
+        return read(db, job_id, True)
+
+    return app
