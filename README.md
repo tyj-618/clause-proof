@@ -7,6 +7,10 @@
 
 数据基础：[CUAD v1](https://huggingface.co/datasets/theatticusproject/cuad)（510 份真实英文合同，13,823 条 span 标注）。
 
+## CP-R03 本地 HTTP 审阅服务
+
+[启动与验证指南](docs/cp-r03-review-service.md)涵盖 PostgreSQL、Alembic、FastAPI 和独立 Worker。每次提交一份英文纯文本合同，在六类条款间分配复核名额。当前仅提供单用户本地 FakeJudge 演示，不需要模型密钥。所有判定均为模拟结果，请勿用于真实法律决策。
+
 ## CP-R02 离线批次复核
 
 已有 dev 运行和本地 CUAD 标注时，可按整批名额规划。默认按置信度升序，先保留全部证据强制复核和失败任务。比例向下取整，或改用 `--max-reviews 40`。强制需求超过名额会返回 `BUDGET_INFEASIBLE`，没有可执行的自动通过集合。
