@@ -7,6 +7,10 @@
 
 数据基础：[CUAD v1](https://huggingface.co/datasets/theatticusproject/cuad)（510 份真实英文合同，13,823 条 span 标注）。
 
+## CP-R05 原文证据审查工作台
+
+[启动与三分钟演示](docs/cp-r05-review-workbench.md) · Vue 3 工作台通过 Vite 连接本地 API。加载合成英文合同，查看六类条款及原文高亮，追加人工名额，确认或纠正判定，再按来源核对最终报告。仅限本地 Mock，未提供生产身份认证。
+
 ## CP-R04 人工复核与最终报告
 
 在本地单用户 Mock 服务上查看复核工作区，预算不足时一次追加名额，逐条确认或纠正，再读取带判定来源的最终报告。操作使用任务级版本和幂等回执。已有 CP-R03 数据库需先升级迁移。参见[接口、复现与限制](docs/cp-r04-human-review.md)。
