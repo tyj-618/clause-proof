@@ -13,16 +13,19 @@ ask、eval、曲线和策略重放均使用 route.decide。
 from __future__ import annotations
 
 import functools
+import json
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
 
-from clauseproof import dataset, integrity, metrics, route, runner, storage
+from clauseproof import budget, dataset, integrity, metrics, risk, route, runner, storage
 from clauseproof.config import LLMConfig, load_config, prices_for
 from clauseproof.judge import CallMeta, Judge, LLMJudge
 from clauseproof.llm import LLMClient
@@ -99,8 +102,9 @@ def _guard(fn: Callable[..., Any]) -> Callable[..., Any]:
 def _root(ctx: typer.Context) -> None:
     """ClauseProof 合同条款审阅：引用可溯源、不确定性可量化。
 
-    三个子命令：
+    子命令
 
+    - plan-review：历史开发批次的定额复核规划
     - ask：单合同演示，恰好一次模型调用
     - eval：批量评测，抽样合同 × 六类条款
     - report：指标与曲线，只读已有运行，不调用模型
@@ -560,10 +564,14 @@ def _print_report(meta: RunMeta, rep: metrics.Report) -> None:
     typer.echo(f"全局 ECE {_fmt_opt(rep.ece)}")
 
 
-def _load_sample(path: Path) -> tuple[RunMeta, list[Record], dict[str, GoldLabel], str]:
+def _load_sample(
+    path: Path, *, dev_only: bool = False
+) -> tuple[RunMeta, list[Record], dict[str, GoldLabel], str]:
     if not path.is_file() or not _meta_path(path).is_file():
         raise ValueError("缺少运行文件或同名 meta")
     meta = storage.read_meta(_meta_path(path))
+    if dev_only and meta.split != "dev":
+        raise ValueError("仅允许 dev 运行")
     records = list(storage.read_records(path))
     gold = dataset.load_gold(split=meta.split, n_contracts=meta.n_contracts, seed=meta.seed)
     metrics.validate(records, gold)
@@ -614,3 +622,51 @@ def _print_curve(run_path: Path, source_path: Path, points: Sequence[route.Routi
             f" {_fmt_opt(point.auto_pass_accuracy):>8} {point.post_review_accuracy:>8.2f}"
         )
         _print_counts(point)
+
+
+def load_dev_sample(path: Path) -> tuple[list[Record], dict[str, GoldLabel]]:
+    """沿用正式报告的完整性检查。派生组只返回实际成员的标签。"""
+    _, rows, gold, _ = _load_sample(path, dev_only=True)
+    return rows, {r.query_id: gold[r.query_id] for r in rows}
+
+
+@app.command("plan-review")
+@_guard
+def plan_review(
+    run: Annotated[Path, typer.Option()],
+    max_reviews: Annotated[int | None, typer.Option()] = None,
+    review_rate: Annotated[str | None, typer.Option()] = None,
+    strategy: Annotated[
+        budget.Strategy, typer.Option(case_sensitive=False)
+    ] = budget.Strategy.CONFIDENCE,
+    fit: Annotated[Path | None, typer.Option()] = None,
+    seed: Annotated[int, typer.Option()] = 42,
+    details: Annotated[bool, typer.Option("--details")] = False,
+) -> None:
+    """离线定额规划。数量与比例二选一。仅 SMOOTHED_RISK 需要 --fit。"""
+    try:
+        limit = budget.ReviewBudget(
+            max_reviews, Decimal(review_rate) if review_rate is not None else None
+        )
+    except InvalidOperation as exc:
+        raise ValueError("非法复核比例") from exc
+    rows, _ = load_dev_sample(run)
+    model = risk.fit(*load_dev_sample(fit)) if fit else None
+    p = budget.plan_review(rows, limit, strategy=strategy, seed=seed, model=model)
+    result = dict(
+        strategy=strategy,
+        seed=seed,
+        status=p.status,
+        reason=p.reason,
+        total=p.total,
+        budget=p.budget,
+        mandatory=len(p.mandatory),
+        shortfall=p.shortfall,
+        extra=len(p.extra),
+        human=None if p.shortfall else p.budget,
+        actual_review_rate=None if p.shortfall else p.budget / p.total,
+        auto=None if p.shortfall else len(p.auto_ids),
+    )
+    if details or p.shortfall:
+        result["tasks"] = [asdict(t) for t in p.mandatory + p.extra]
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2))

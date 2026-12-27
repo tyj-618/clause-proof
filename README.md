@@ -7,6 +7,17 @@
 
 数据基础：[CUAD v1](https://huggingface.co/datasets/theatticusproject/cuad)（510 份真实英文合同，13,823 条 span 标注）。
 
+## CP-R02 离线批次复核
+
+已有 dev 运行和本地 CUAD 标注时，可按整批名额规划。默认按置信度升序，先保留全部证据强制复核和失败任务。比例向下取整，或改用 `--max-reviews 40`。强制需求超过名额会返回 `BUDGET_INFEASIBLE`，没有可执行的自动通过集合。
+
+```bash
+uv run clauseproof plan-review --run results/m1-eval.jsonl --review-rate 0.25 --details
+uv run python scripts/budget_experiment.py --out /tmp/clauseproof-r02.json
+```
+
+实验输出须使用新路径。详见[固定划分与合同五折离线复算](docs/experiments/cp-r02-budgeted-review.md)。
+
 ## CP-R01 评测口径
 
 `recorded` 展示原始路由，`replay` 按 cp-r01-v1 和阈值 0.8 离线重放。下表保留 M1 历史结果。
