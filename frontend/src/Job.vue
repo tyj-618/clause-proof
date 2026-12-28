@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { executionSummary } from './model'
 import { onUnmounted, ref, shallowRef } from 'vue'
 import { useRoute } from 'vue-router'
 import { LoaderCircle, ArrowLeft } from 'lucide-vue-next'
@@ -121,9 +122,10 @@ load()
     </h2>
     <template v-if="state"
       ><p>{{ state.title }} · {{ state.completed_items }} / {{ state.total_items }}</p>
+      <p>{{ executionSummary(state) }}</p>
       <progress :value="state.completed_items" :max="state.total_items" />
       <p>成功 {{ state.success_items }} · 失败 {{ state.failed_items }}</p>
-      <p v-if="stalled">等待时间较长，请检查独立 Worker 是否运行。</p></template
+      <p v-if="stalled">等待时间较长，请检查 Worker 是否运行，执行配置须与该任务一致。</p></template
     >
     <RouterLink to="/">返回新建审查</RouterLink>
   </main>

@@ -472,3 +472,45 @@ test('CP-R05-001 rejects inconsistent report copies and recovers by GET only', a
   expect(await (await page.request.get(endpoint)).json()).toEqual(original)
   console.log('CP-R05-001', id, 'unchanged workspace and report; version 2; writes 0')
 })
+
+test('R06 local identity, evidence, capacity recovery and final usage', async ({ page }) => {
+  const simulated = process.env.CP_JUDGE_MODE === 'simulated'
+  const failure = simulated && process.env.CP_SIM_SCENARIO === 'failure'
+  const mode = simulated ? 'simulated' : 'mock'
+  const health = await (await page.request.get('/health')).json()
+  expect(health.judge_mode).toBe(mode)
+  const id = await make(page, true)
+  const blocked = await read(page, id)
+  expect(blocked.judge_mode).toBe(mode)
+  expect(blocked.review_status).toBe('BUDGET_REQUIRED')
+  const info = page.getByTestId('execution')
+  await expect(info).toContainText(simulated ? '离线协议模拟' : '本地 Mock')
+  await row(page, 'GOVERNING_LAW').click()
+  await page.getByText(/定位原文/).click()
+  await expect(page.locator('.paper .current')).toHaveText(law)
+  await page.getByRole('combobox').selectOption({ label: '1' })
+  await button(page, '追加名额').click()
+  await version(page, 1)
+  await row(page, 'CAP_ON_LIABILITY').click()
+  if (simulated) {
+    await expect(info).toContainText('已占名额 6/6')
+    await expect(info).toContainText(failure ? '用量未知 1 项' : '用量未知 0 项')
+    if (failure) await expect(page.getByText(/HTTP_503/)).toBeVisible()
+  }
+  await button(page, '不存在').click()
+  await page.getByLabel('复核说明').fill('Synthetic review only')
+  await decide(page)
+  const final = await finish(page, id, 2)
+  expect(final).toMatchObject({ judge_mode: mode, human: 1, auto: 5, corrected: 1 })
+  expect(final.usage).toEqual(blocked.usage)
+  if (simulated) {
+    const known = failure ? 5 : 6
+    expect(final.usage).toEqual({
+      reserved: 6, responses: known, known_input: known * 100, known_output: known * 20,
+      unknown: failure ? 1 : 0,
+    })
+    await expect(info).toContainText('已知模拟 Token 输入 ' + known * 100 + ' / 输出 ' + known * 20)
+  }
+  expect(JSON.stringify([health, blocked, final]) + await page.locator('body').innerText())
+    .not.toMatch(/offline-placeholder|SYNTHETIC_SENTINEL|Authorization|Traceback|postgresql:|<contract>/i)
+})

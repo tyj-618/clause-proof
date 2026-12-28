@@ -48,6 +48,7 @@ class Job(Base):
     idempotency_key: Mapped[str] = mapped_column(sa.String(128), unique=True)
     request_hash: Mapped[str] = mapped_column(sa.String(64))
     title: Mapped[str] = mapped_column(sa.String(200))
+    execution: Mapped[dict] = mapped_column(server_default=sa.FetchedValue())
     contract_text: Mapped[str]
     max_reviews: Mapped[int]
     review_version: Mapped[int] = mapped_column(server_default="0")
@@ -80,6 +81,14 @@ class Item(Base):
     review_reason: Mapped[str | None]
     error_code: Mapped[str | None]
     completed_at: Mapped[datetime | None]
+    call_id: Mapped[UUID | None] = mapped_column(unique=True)
+    call_version: Mapped[int | None]
+    reserved_at: Mapped[datetime | None]
+    prompt_hash: Mapped[str | None]
+    call_state: Mapped[str] = mapped_column(server_default="NONE")
+    latency_ms: Mapped[float | None]
+    input_tokens: Mapped[int | None]
+    output_tokens: Mapped[int | None]
 
 
 class Operation(Base):

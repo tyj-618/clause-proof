@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from clauseproof.locate import locate
 from clauseproof.models import ClauseKey, Route
 from clauseproof.service.db import Item, Job, Operation, Sessions
-from clauseproof.service.review import allocation, assign
+from clauseproof.service.review import allocation, assign, audit, call_details
 
 
 class Input(BaseModel):
@@ -165,7 +165,9 @@ class Snapshot:
         result = dict(
             job_id=job.id,
             title=job.title,
-            judge_mode="mock",
+            judge_mode=job.execution["judge_mode"],
+            execution=job.execution,
+            usage=audit(self.items),
             job_status=job.status,
             review_status=self.status,
             review_version=job.review_version,
@@ -204,6 +206,7 @@ class Snapshot:
             row = dict(
                 clause=item.clause,
                 machine=initial,
+                call=call_details(item),
                 review_route=item.review_route,
                 review_reason=item.review_reason,
                 decision=receipt(op) if op else None,

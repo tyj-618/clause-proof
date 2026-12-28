@@ -9,10 +9,11 @@ from uuid import UUID, uuid4
 import sqlalchemy as sa
 from sqlalchemy.orm import Session, sessionmaker
 
-from clauseproof.judge import Judge
+from clauseproof.judge import prompt_digest
 from clauseproof.models import ClauseKey, Query
 from clauseproof.service.db import Item, Job, Sessions, engine
 from clauseproof.service.review import FakeJudge, assign, evaluate
+from clauseproof.service.simulation import Profile, Result, Simulation
 
 
 class LostClaim(Exception):
@@ -58,23 +59,55 @@ def finish(job: Job, error: str | None = None) -> None:
     job.updated_at = job.finished_at = now()
 
 
+def complete(item: Item, data: dict | None, error: str | None) -> None:
+    item.status = "SUCCEEDED" if data is not None else "FAILED"
+    item.judgment = data
+    item.error_code = error
+    item.completed_at = now()
+
+
+def query_for(token: Claim, clause: ClauseKey) -> Query:
+    return Query(f"{token.job_id}::{clause.name}", str(token.job_id), clause, token.text)
+
+
 class Worker:
-    def __init__(self, db: Sessions, owner: str, judge: Judge, lease: int = 30, attempts: int = 3):
+    def __init__(
+        self,
+        db: Sessions,
+        owner: str,
+        judge: FakeJudge | Simulation,
+        lease: int = 30,
+        attempts: int = 3,
+    ):
         if not owner.strip() or lease < 1 or attempts < 1:
             raise ValueError("invalid worker configuration")
+        if not isinstance(judge, (FakeJudge, Simulation)):
+            raise ValueError("Offline judges only")
+        self.profile = judge.profile if isinstance(judge, Simulation) else Profile()
         self.db, self.owner, self.judge = db, owner, judge
         self.duration = timedelta(seconds=lease)
         self.attempts = attempts
+
+    def owned(self, session: Session, token: Claim) -> Job:
+        job = locked(session, token)
+        if (
+            token.owner != self.owner
+            or job.execution != self.profile.identity
+            or job.contract_text != token.text
+        ):
+            raise LostClaim
+        return job
 
     def claim(self) -> Claim | None:
         with self.db.begin() as session:
             stmt = (
                 sa.select(Job)
                 .where(
+                    Job.execution == self.profile.identity,
                     sa.or_(
                         Job.status == "QUEUED",
                         sa.and_(Job.status == "RUNNING", Job.lease_until <= now()),
-                    )
+                    ),
                 )
                 .order_by(Job.created_at, Job.id)
                 .limit(1)
@@ -84,7 +117,6 @@ class Worker:
             if not job:
                 return None
             batch = items(session, job)
-            pending = {i.clause for i in batch if i.status == "PENDING"}
             exhausted = job.attempt_count >= self.attempts
             job.status = "RUNNING"
             job.lease_owner = self.owner
@@ -93,6 +125,15 @@ class Worker:
             job.claim_version += 1
             if not exhausted:
                 job.attempt_count += 1
+            # Only a new fenced claim may retire an outstanding reservation.
+            for item in batch:
+                if item.call_state == "RESERVED":
+                    item.call_state = "UNKNOWN"
+                    complete(item, None, "RESULT_UNKNOWN")
+                elif exhausted and self.profile.mode == "simulated" and item.status == "PENDING":
+                    item.call_state = "SKIPPED"
+                    complete(item, None, "ATTEMPTS_EXHAUSTED")
+            pending = {i.clause for i in batch if i.status == "PENDING"}
             token = Claim(
                 job.id,
                 self.owner,
@@ -115,36 +156,87 @@ class Worker:
 
     def renew(self, token: Claim) -> None:
         with self.db.begin() as session:
-            job = locked(session, token)
+            job = self.owned(session, token)
             job.lease_until = now() + self.duration
             job.updated_at = now()
 
     def save(self, token: Claim, clause: ClauseKey, data: dict | None) -> None:
         with self.db.begin() as session:
-            job = locked(session, token)
+            job = self.owned(session, token)
             item = session.get(Item, (job.id, clause.name))
             if item.status != "PENDING":
                 raise LostClaim
-            item.status = "SUCCEEDED" if data is not None else "FAILED"
-            item.judgment = data
-            item.error_code = None if data is not None else "MODEL_FAILURE"
-            item.completed_at = now()
+            if self.profile.mode != "mock":
+                raise LostClaim
+            complete(item, data, None if data is not None else "MODEL_FAILURE")
+            job.updated_at = now()
+
+    def reserve(self, token: Claim, clause: ClauseKey) -> UUID | None:
+        """The job lock serializes quota decisions across all six item keys."""
+        if self.profile.mode != "simulated" or clause not in token.pending:
+            raise LostClaim
+        fingerprint = prompt_digest(query_for(token, clause))
+        with self.db.begin() as session:
+            job = self.owned(session, token)
+            batch = items(session, job)
+            item = next(i for i in batch if i.clause == clause.name)
+            if item.status != "PENDING" or item.call_state != "NONE":
+                raise LostClaim
+            job.updated_at = now()
+            job.lease_until = now() + self.duration
+            if sum(i.call_id is not None for i in batch) >= job.execution["call_limit"]:
+                item.call_state = "SKIPPED"
+                complete(item, None, "CALL_LIMIT")
+                return None
+            item.call_state = "RESERVED"
+            item.call_id = uuid4()
+            item.call_version = token.version
+            item.prompt_hash = fingerprint
+            item.reserved_at = now()
+            return item.call_id
+
+    def save_call(self, token: Claim, clause: ClauseKey, call_id: UUID, result: Result) -> None:
+        with self.db.begin() as session:
+            job = self.owned(session, token)
+            item = session.get(Item, (job.id, clause.name))
+            if (
+                not item
+                or item.status != "PENDING"
+                or item.call_state != "RESERVED"
+                or item.call_id != call_id
+                or item.call_version != token.version
+                or result.query_id != f"{job.id}::{item.clause}"
+                or result.prompt_hash != item.prompt_hash
+            ):
+                raise LostClaim
+            item.call_state = "RESPONSE" if result.error in (None, "INVALID_BUSINESS") else "ERROR"
+            item.latency_ms = result.latency_ms
+            item.input_tokens = result.input_tokens
+            item.output_tokens = result.output_tokens
+            complete(item, result.data, result.error)
             job.updated_at = now()
 
     def finalize(self, token: Claim) -> None:
         with self.db.begin() as session:
-            job = locked(session, token)
+            job = self.owned(session, token)
             assign(job, items(session, job))
             finish(job)
 
     def fail(self, token: Claim) -> None:
         with self.db.begin() as session:
-            finish(locked(session, token), "EXECUTION_ERROR")
+            finish(self.owned(session, token), "EXECUTION_ERROR")
 
     def execute(self, token: Claim) -> None:
         for clause in token.pending:
+            query = query_for(token, clause)
+            if isinstance(self.judge, Simulation):
+                call_id = self.reserve(token, clause)
+                if call_id:
+                    # No session or DB transaction spans the transport.
+                    result = self.judge.run(query)
+                    self.save_call(token, clause, call_id, result)
+                continue
             self.renew(token)
-            query = Query(f"{token.job_id}::{clause.name}", str(token.job_id), clause, token.text)
             try:
                 data = evaluate(self.judge, query)
             except Exception:
@@ -171,7 +263,9 @@ def main() -> None:
     parser.add_argument("--lease", type=int, default=30)
     parser.add_argument("--attempts", type=int, default=3)
     args = parser.parse_args()
-    worker = Worker(sessionmaker(engine()), args.owner, FakeJudge(), args.lease, args.attempts)
+    profile = Profile.configured()
+    judge = FakeJudge() if profile.mode == "mock" else Simulation.local(profile)
+    worker = Worker(sessionmaker(engine()), args.owner, judge, args.lease, args.attempts)
     while True:
         try:
             worked = worker.once()
