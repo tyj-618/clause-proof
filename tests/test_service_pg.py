@@ -72,7 +72,7 @@ def test_migration(db):
             )
         assert (
             conn.exec_driver_sql("select version_num from alembic_version").scalar_one()
-            == "r04_human_review"
+            == "r06_model_execution"
         )
 
 

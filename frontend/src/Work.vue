@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { executionSummary } from './model'
 import { computed, ref, shallowRef, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import {
@@ -213,6 +214,7 @@ function confirmDecision() {
         待复核 {{ job.pending_reviews }} 项 <ChevronRight />
       </button>
     </div>
+    <div class="notice" data-testid="execution">{{ executionSummary(job) }}</div>
     <div v-if="locked && !retry" role="status" class="notice">正在同步复核状态…</div>
     <div v-else-if="notice" class="notice" :class="{ warn: conflict }" role="status">
       <Info />{{ notice }}<button aria-label="关闭提示" @click="emit('dismiss')"><X /></button>
@@ -306,11 +308,14 @@ function confirmDecision() {
           </div>
           <div class="between result">
             <strong>{{ machine.present ? labels[machine.present] : '无判定' }}</strong
-            ><span title="Mock 输出，未校准"
+            ><span title="离线演示输出，未校准"
               >置信度 <b>{{ confidence(machine.confidence) }}</b></span
             >
           </div>
           <p>{{ !item.review_reason && blocked ? '等待预算分配' : reason(item.review_reason) }}</p>
+          <small v-if="job.judge_mode === 'simulated' && machine.error_code">
+            模拟调用 · {{ machine.error_code }}
+          </small>
           <div v-if="!machine.spans.length" class="noquote">无机器引用</div>
           <div v-for="(s, i) in machine.spans" :key="i" class="quote">
             <small

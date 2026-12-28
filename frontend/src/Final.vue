@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { executionSummary } from './model'
 import { ArrowLeft, ArrowUpRight, FileCheck2 } from 'lucide-vue-next'
 import { clauses, labels, confidence, sources, reason, order, type Report } from './model'
 const { report } = defineProps<{ report: Report }>()
@@ -12,6 +13,7 @@ const back = '/jobs/' + report.job_id
       <div>
         <h1>最终审查报告</h1>
         <p>{{ report.title }}</p>
+        <p data-testid="execution">{{ executionSummary(report) }}</p>
       </div>
       <span class="seal"><FileCheck2 />复核完成 · v{{ report.review_version }}</span>
     </div>
@@ -47,7 +49,11 @@ const back = '/jobs/' + report.job_id
           >
           <strong><small>最终 </small>{{ labels[row.final_present] }}</strong>
           <span class="tag" :class="row.final_source">{{ sources[row.final_source] }}</span>
-          <span>{{ reason(row.review_reason) }}</span>
+          <span>{{ reason(row.review_reason) }}
+            <small v-if="report.judge_mode === 'simulated' && row.machine.error_code">
+              {{ row.machine.error_code }}
+            </small>
+          </span>
         </div>
         <div
           v-for="(s, i) in row.final_evidence"
@@ -62,6 +68,6 @@ const back = '/jobs/' + report.job_id
         <p v-if="row.decision?.note">复核说明 · {{ row.decision.note }}</p>
       </article>
     </div>
-    <p>本地 Mock · 机器置信度未经校准，人工纠正次数仅统计操作。合成演示结果不能作为法律意见。</p>
+    <p>本地离线 · 机器置信度未经校准，人工纠正次数仅统计操作。合成演示结果不能作为法律意见。</p>
   </main>
 </template>

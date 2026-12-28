@@ -43,8 +43,9 @@ async function connect() {
   status.value = '正在连接'
   offline.value = false
   try {
-    await health(signal)
-    if (!signal.aborted) status.value = '服务在线'
+    const mode = await health(signal)
+    if (!signal.aborted)
+      status.value = mode === 'mock' ? '服务在线 · Mock' : '服务在线 · 离线协议模拟'
   } catch (e) {
     if (!signal.aborted) {
       offline.value = true

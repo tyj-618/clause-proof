@@ -78,6 +78,34 @@ export type FinalItem = Row & {
   final_present: Verdict
   final_evidence: Evidence[]
 }
+export type Mode = 'mock' | 'simulated'
+export type Execution = {
+  judge_mode: Mode
+  model: string
+  protocol: string
+  version: string
+  prompt_version: string
+  call_limit: number
+}
+export type Usage = {
+  reserved: number
+  responses: number
+  known_input: number
+  known_output: number
+  unknown: number
+}
+
+export function executionSummary(job: Base) {
+  if (job.judge_mode === 'mock') return '本地 Mock · 无协议调用'
+  const u = job.usage!
+  return [
+    '离线协议模拟 · ' + job.execution!.model,
+    '已占名额 ' + u.reserved + '/' + job.execution!.call_limit,
+    '已知模拟 Token 输入 ' + u.known_input + ' / 输出 ' + u.known_output,
+    '用量未知 ' + u.unknown + ' 项',
+  ].join(' · ')
+}
+
 type Base = {
   job_id: string
   title: string
@@ -85,7 +113,9 @@ type Base = {
   review_version: number
   max_reviews: number
   effective_max_reviews: number
-  judge_mode: 'mock'
+  judge_mode: Mode
+  execution?: Execution
+  usage?: Usage
 }
 export type Progress = Base & {
   status: 'QUEUED' | 'RUNNING' | 'FAILED' | 'PLANNED' | 'BUDGET_INFEASIBLE'

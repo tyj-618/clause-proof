@@ -22,7 +22,7 @@ const route = useRoute()
         >{{ name }}</span
       >
     </nav>
-    <div class="mode"><ShieldCheck :size="17" /> 本地 Mock <small>仅限合成合同 · 无身份认证</small></div>
+    <div class="mode"><ShieldCheck :size="17" /> 本地离线 <small>仅限合成合同 · 无身份认证</small></div>
   </header>
   <RouterView :key="route.path" />
 </template>

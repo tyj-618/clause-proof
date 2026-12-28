@@ -11,10 +11,13 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from clauseproof.llm import LLMClient
 from clauseproof.models import ClauseKey, Judgment, Presence, Query
+
+if TYPE_CHECKING:
+    from clauseproof.service.simulation import OfflineClient
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,8 +26,8 @@ class CallMeta:
 
     model: str
     prompt_hash: str
-    input_tokens: int
-    output_tokens: int
+    input_tokens: int | None
+    output_tokens: int | None
     latency_ms: float
     cached: bool
 
@@ -159,6 +162,10 @@ def _prompt_hash(system: str, user: str) -> str:
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
+def prompt_digest(query: Query) -> str:
+    return _prompt_hash(*build_prompt(query))
+
+
 class LLMJudge:
     """判定器实现：构造提示词 → 单次调用 LLMClient → 解析输出。
 
@@ -166,7 +173,7 @@ class LLMJudge:
     不属于判定层。LLMClient 抛出的 RuntimeError 不捕获，直接上抛给 runner。
     """
 
-    def __init__(self, client: LLMClient, *, max_tokens: int | None = None) -> None:
+    def __init__(self, client: LLMClient | OfflineClient, *, max_tokens: int | None = None) -> None:
         self._client = client
         self._max_tokens = max_tokens
 

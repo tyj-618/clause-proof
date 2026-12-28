@@ -19,6 +19,7 @@ from sqlalchemy.orm import sessionmaker
 from clauseproof.service.api import create_app
 from clauseproof.service.db import engine
 from clauseproof.service.review import FakeJudge
+from clauseproof.service.simulation import Profile, Simulation
 from clauseproof.service.worker import Worker
 
 
@@ -47,11 +48,12 @@ class CountedFakeJudge(FakeJudge):
 
 def work(schema):
     db = sessionmaker(engine(test=True, schema=schema))
-    judge = CountedFakeJudge()
+    profile = Profile.configured()
+    judge = CountedFakeJudge() if profile.mode == "mock" else Simulation.local(profile)
     worker = Worker(db, "e2e", judge)
     while True:
         if worker.once():
-            if folder := os.getenv("CP_R05_EVIDENCE"):
+            if isinstance(judge, CountedFakeJudge) and (folder := os.getenv("CP_R05_EVIDENCE")):
                 Path(folder, "judge-calls.json").write_text(json.dumps(judge.calls, indent=2))
         else:
             time.sleep(0.15)

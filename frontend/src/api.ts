@@ -3,6 +3,9 @@ import {
   statuses,
   uuid,
   type Change,
+  type Mode,
+  type Execution,
+  type Usage,
   type Clause,
   type Progress,
   type Report,
@@ -88,14 +91,37 @@ async function request(path: string, signal: AbortSignal, op?: Operation) {
     throw new ApiError(signal.aborted ? -2 : timeout.aborted ? -1 : 0)
   }
 }
+const count = (x: number) => Number.isInteger(x) && x >= 0 && x <= 6
+function validateExecution(d: { judge_mode: Mode; execution?: Execution; usage?: Usage }, task = false) {
+  const e = d.execution
+  const u = d.usage
+  // Pre-R06 mock responses carry no call accounting.
+  if (d.judge_mode === 'mock' && e === undefined && u === undefined) return
+  check(e && d.judge_mode === e.judge_mode && count(e.call_limit))
+  check(
+    (d.judge_mode === 'mock' && e.model === 'fake' && e.protocol === 'none' && e.call_limit === 0) ||
+      (d.judge_mode === 'simulated' && e.model === 'simulated-v1' && e.protocol === 'openai' &&
+        [e.version, e.prompt_version].every((v) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v))),
+  )
+  if (task) {
+    check(u && [u.reserved, u.responses, u.unknown].every(count))
+    check(u.reserved <= e.call_limit && u.responses <= u.reserved &&
+      u.unknown <= u.reserved && u.reserved - u.unknown <= u.responses)
+    check([u.known_input, u.known_output].every((n) => Number.isSafeInteger(n) && n >= 0))
+    if (u.unknown === u.reserved) check(u.known_input === 0 && u.known_output === 0)
+  }
+}
+
 export async function send(
   op: Operation,
   signal: AbortSignal,
 ): Promise<{ job_id: string; review_version?: number }> {
   const row = await request(op.url, signal, op)
   check(uuid.test(row.job_id))
-  if (op.url === root) check(row.judge_mode === 'mock' && row.total_items === 6)
-  else {
+  if (op.url === root) {
+    validateExecution(row)
+    check(row.total_items === 6)
+  } else {
     const body = JSON.parse(op.body)
     check(
       op.url.startsWith(root + '/' + row.job_id + '/') &&
@@ -107,15 +133,16 @@ export async function send(
 }
 export async function health(signal: AbortSignal) {
   const data = await request('/health', signal)
-  check(data.status === 'ok' && data.database === 'ok' && data.judge_mode === 'mock')
+  check(data.status === 'ok' && data.database === 'ok')
+  validateExecution(data)
+  return data.judge_mode as Mode
 }
-const count = (x: number) => Number.isInteger(x) && x >= 0 && x <= 6
 async function read(id: string, suffix: string, signal: AbortSignal) {
   check(uuid.test(id))
   const d = await request(root + '/' + id + suffix, signal)
+  validateExecution(d, true)
   check(
     d.job_id === id.toLowerCase() &&
-      d.judge_mode === 'mock' &&
       d.total_items === 6 &&
       typeof d.title === 'string' &&
       Number.isInteger(d.review_version) &&

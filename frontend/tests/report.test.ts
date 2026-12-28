@@ -380,3 +380,33 @@ describe('CP-R05-001 final report contract', () => {
     expect(await load(d)).toEqual(d)
   })
 })
+
+describe('offline execution identity', () => {
+  function simulated() {
+    const d = fixture()
+    d.judge_mode = 'simulated'
+    d.execution = {
+      judge_mode: 'simulated', model: 'simulated-v1', protocol: 'openai',
+      version: '1'.repeat(64), prompt_version: '2'.repeat(64), call_limit: 6,
+    }
+    d.usage = { reserved: 6, responses: 6, known_input: 500, known_output: 100, unknown: 1 }
+    return d
+  }
+  it('keeps D01 evidence and ownership checks for simulated responses', async () => {
+    const d = simulated()
+    expect(await load(d)).toEqual(d)
+    d.items[0].final_evidence[0].quote = 'wrong'
+    await rejects(d)
+    const other = simulated()
+    other.items[1].decision!.job_id = 'another'
+    await rejects(other)
+  })
+  it('rejects unknown modes, mismatched identities and impossible usage', async () => {
+    await rejects({ ...fixture(), judge_mode: 'live' } as unknown as Report)
+    const d = simulated()
+    await rejects({ ...d, judge_mode: 'mock' })
+    await rejects({ ...d, usage: undefined })
+    for (const invalid of [{ reserved: 7 }, { unknown: -1 }, { known_output: true }, { responses: 0 }])
+      await rejects({ ...d, usage: { ...d.usage, ...invalid } } as Report)
+  })
+})

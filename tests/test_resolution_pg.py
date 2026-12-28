@@ -501,12 +501,13 @@ def test_upgrade_populated(db):
 
         before = legacy()
         assert len(before[1]) == 18
-        migrate(conn)
+        command.upgrade(cfg, "r04_human_review")
         assert legacy() == before
         assert (
             conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar()
             == "r04_human_review"
         )
+        migrate(conn)
     assert machine_before == machine_snapshot(db)
     assert state(db)["versions"] == [0, 0, 0] and state(db)["actions"] == []
     for path, status in [

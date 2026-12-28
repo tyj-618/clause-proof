@@ -7,6 +7,10 @@
 
 数据基础：[CUAD v1](https://huggingface.co/datasets/theatticusproject/cuad)（510 份真实英文合同，13,823 条 span 标注）。
 
+## CP-R06 离线模型协议与异步调用
+
+默认仍用 Mock。可在专用测试库运行 [离线协议模拟](docs/cp-r06-model-execution.md)，用现有工作台验证 Prompt、OpenAI 兼容报文、证据路由及人工复核。每条款最多申请一次发送，无法确认结果时保留名额并转人工。模拟 Token 仅用于验证统计，真实模型调用为零。
+
 ## CP-R05 原文证据审查工作台
 
 [启动与三分钟演示](docs/cp-r05-review-workbench.md) · Vue 3 工作台通过 Vite 连接本地 API。加载合成英文合同，查看六类条款及原文高亮，追加人工名额，确认或纠正判定，再按来源核对最终报告。仅限本地 Mock，未提供生产身份认证。

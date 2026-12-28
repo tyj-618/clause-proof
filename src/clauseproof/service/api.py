@@ -18,6 +18,8 @@ from sqlalchemy.orm import defer, sessionmaker
 from clauseproof.models import ClauseKey
 from clauseproof.service import resolution
 from clauseproof.service.db import Item, Job, Sessions, engine
+from clauseproof.service.review import audit, call_details
+from clauseproof.service.simulation import Profile
 
 ROOT = "/api/v1/review-jobs"
 
@@ -46,10 +48,12 @@ class Receipt(BaseModel):
     status: str
     total_items: int
     created_at: datetime
-    judge_mode: Literal["mock"] = "mock"
+    judge_mode: Literal["mock", "simulated"]
+    execution: dict
 
 
 class Progress(Receipt):
+    usage: dict
     title: str
     completed_items: int
     success_items: int
@@ -72,6 +76,7 @@ class Evidence(BaseModel):
 
 
 class Outcome(BaseModel):
+    call: dict
     clause: str
     status: str
     present: str | None = None
@@ -97,10 +102,17 @@ class Results(Progress):
     items: list[Outcome]
 
 
-def submit(db: Sessions, body: Submission, key: str, response: Response) -> Receipt:
+def submit(
+    db: Sessions, body: Submission, key: str, response: Response, profile: Profile
+) -> Receipt:
     digest = body.digest()
     with db.begin() as session:
-        stmt = insert(Job).values(**body.model_dump(), request_hash=digest, idempotency_key=key)
+        stmt = insert(Job).values(
+            **body.model_dump(),
+            request_hash=digest,
+            idempotency_key=key,
+            execution=profile.identity,
+        )
         job = session.scalar(
             stmt.on_conflict_do_nothing(index_elements=[Job.idempotency_key]).returning(Job)
         )
@@ -114,7 +126,12 @@ def submit(db: Sessions, body: Submission, key: str, response: Response) -> Rece
         response.headers["Location"] = f"{ROOT}/{job.id}"
         response.headers["Idempotency-Replayed"] = str(replay).lower()
         return Receipt(
-            job_id=job.id, status=job.status, total_items=len(ClauseKey), created_at=job.created_at
+            judge_mode=job.execution["judge_mode"],
+            execution=job.execution,
+            job_id=job.id,
+            status=job.status,
+            total_items=len(ClauseKey),
+            created_at=job.created_at,
         )
 
 
@@ -125,6 +142,12 @@ def poll(db: Sessions, job_id: UUID) -> Progress:
     stmt = (
         select(
             Job.id.label("job_id"),
+            Job.execution,
+            func.count(Item.call_id).label("reserved"),
+            count.filter(Item.call_state == "RESPONSE").label("responses"),
+            func.coalesce(func.sum(Item.input_tokens), 0).label("known_input"),
+            func.coalesce(func.sum(Item.output_tokens), 0).label("known_output"),
+            func.count(Item.call_id).filter(Item.input_tokens.is_(None)).label("unknown"),
             Job.status,
             Job.title,
             Job.max_reviews,
@@ -147,7 +170,10 @@ def poll(db: Sessions, job_id: UUID) -> Progress:
         row = session.execute(stmt).mappings().one_or_none()
         if row is None:
             raise HTTPException(404, "Job not found")
-        return Progress(**row)
+        usage = {
+            k: row[k] for k in ("reserved", "responses", "known_input", "known_output", "unknown")
+        }
+        return Progress(**row, judge_mode=row["execution"]["judge_mode"], usage=usage)
 
 
 def read(db: Sessions, job_id: UUID) -> Results:
@@ -166,6 +192,9 @@ def read(db: Sessions, job_id: UUID) -> Results:
         ok = sum(i.status == "SUCCEEDED" for _, i in rows)
         failed = sum(i.status == "FAILED" for _, i in rows)
         progress = Progress(
+            judge_mode=job.execution["judge_mode"],
+            execution=job.execution,
+            usage=audit([i for _, i in rows]),
             job_id=job.id,
             status=job.status,
             title=job.title,
@@ -189,6 +218,7 @@ def read(db: Sessions, job_id: UUID) -> Results:
             items=[
                 Outcome(
                     clause=i.clause,
+                    call=call_details(i),
                     status=i.status,
                     review_route=i.review_route,
                     review_reason=i.review_reason,
@@ -200,9 +230,10 @@ def read(db: Sessions, job_id: UUID) -> Results:
         )
 
 
-def create_app(db: Sessions | None = None) -> FastAPI:
+def create_app(db: Sessions | None = None, profile: Profile | None = None) -> FastAPI:
+    profile = profile or Profile.configured()
     db = db or sessionmaker(engine())
-    app = FastAPI(title="ClauseProof · local mock")
+    app = FastAPI(title="ClauseProof · local offline")
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
@@ -215,8 +246,13 @@ def create_app(db: Sessions | None = None) -> FastAPI:
     @app.get("/health")
     def health() -> dict:
         with db() as session:
-            session.execute(select(Job.id, Item.clause).join(Item).limit(1))
-        return {"status": "ok", "database": "ok", "judge_mode": "mock"}
+            session.execute(select(Job.execution, Item.call_state).join(Item).limit(1))
+        return {
+            "status": "ok",
+            "database": "ok",
+            "judge_mode": profile.mode,
+            "execution": profile.identity,
+        }
 
     @app.post(ROOT, status_code=202)
     def create(
@@ -226,7 +262,7 @@ def create_app(db: Sessions | None = None) -> FastAPI:
     ) -> Receipt:
         if not idempotency_key.strip() or "\x00" in idempotency_key:
             raise HTTPException(422, "Invalid key")
-        return submit(db, body, idempotency_key, response)
+        return submit(db, body, idempotency_key, response, profile)
 
     @app.get(ROOT + "/{job_id}")
     def progress(job_id: UUID) -> Progress:

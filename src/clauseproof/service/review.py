@@ -47,6 +47,10 @@ def evaluate(judge: Judge, query: Query) -> dict | None:
         decision, _ = judge.judge(query)
     except ModelFailure:
         return None
+    return checked_result(decision, query)
+
+
+def checked_result(decision: Judgment, query: Query) -> dict:
     spans = locate(decision.quotes, query.contract_text)
     checked, initial, reason = route.decide(decision, spans, 0)
     return dict(
@@ -126,3 +130,28 @@ def assign(job: Job, items: list[Item]) -> None:
         item.review_route, item.review_reason = routes[item.clause]
     job.status = "BUDGET_INFEASIBLE" if summary["shortfall"] else "PLANNED"
     job.result_summary = summary
+
+
+def audit(items: list[Item]) -> dict:
+    """Only reserved calls with no validated counters contribute to unknown usage."""
+    return dict(
+        reserved=sum(i.call_id is not None for i in items),
+        responses=sum(i.call_state == "RESPONSE" for i in items),
+        known_input=sum(i.input_tokens for i in items if i.input_tokens is not None),
+        known_output=sum(i.output_tokens for i in items if i.output_tokens is not None),
+        unknown=sum(i.call_id is not None and i.input_tokens is None for i in items),
+    )
+
+
+def call_details(item: Item) -> dict:
+    return dict(
+        state=item.call_state,
+        call_id=item.call_id,
+        claim_version=item.call_version,
+        reserved_at=item.reserved_at,
+        prompt_hash=item.prompt_hash,
+        latency_ms=item.latency_ms,
+        usage_known=item.input_tokens is not None,
+        input_tokens=item.input_tokens,
+        output_tokens=item.output_tokens,
+    )
