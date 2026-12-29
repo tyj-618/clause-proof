@@ -154,4 +154,31 @@ def call_details(item: Item) -> dict:
         usage_known=item.input_tokens is not None,
         input_tokens=item.input_tokens,
         output_tokens=item.output_tokens,
+        **(
+            dict(
+                reserve_micro=item.reserve_micro,
+                estimated_micro=item.estimated_micro,
+                cached_tokens=item.cached_tokens,
+            )
+            if item.reserve_micro is not None
+            else {}
+        ),
+    )
+
+
+def cost_audit(job: Job, batch: list[Item]) -> dict:
+    settled = sum(i.estimated_micro for i in batch if i.estimated_micro is not None)
+    held = sum(
+        i.reserve_micro for i in batch if i.reserve_micro is not None and i.estimated_micro is None
+    )
+    return dict(
+        estimated_micro=settled,
+        held_micro=held,
+        unpriced=sum(i.reserve_micro is not None and i.estimated_micro is None for i in batch),
+        remaining_micro=job.execution["budget_micro"] - settled - held,
+        known_cached=sum(i.cached_tokens or 0 for i in batch),
+        assumed_misses=sum(
+            i.cached_tokens is None and i.estimated_micro is not None for i in batch
+        ),
+        bill_micro=None,
     )

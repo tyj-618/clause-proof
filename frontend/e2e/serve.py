@@ -33,7 +33,20 @@ def guard(c, schema):
 
 def serve(schema):
     db = sessionmaker(engine(test=True, schema=schema))
-    uvicorn.run(create_app(db), host="127.0.0.1", port=8015, access_log=False)
+    app = create_app(db)
+    # Isolated launcher only. No model dispatch route on the application.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
+    from test_controlled_pg import Meter, permit
+
+    meter = Meter(db)
+    seeded = meter.worker(permit("browser")).run()
+    assert meter.sent == 6
+
+    @app.get("/api/test-fixture")
+    def fixture():
+        return {"job_id": seeded["job_id"], "mock_sends": meter.sent}
+
+    uvicorn.run(app, host="127.0.0.1", port=8015, access_log=False)
 
 
 class CountedFakeJudge(FakeJudge):

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, report } from '../src/api'
-import { order, type Citation, type FinalItem, type Report, type Span } from '../src/model'
+import { executionSummary, order, type Citation, type FinalItem, type Report, type Span } from '../src/model'
 
 const id = '20000000-0000-0000-0000-000000000001'
 const exact: Span = {
@@ -389,6 +389,12 @@ describe('offline execution identity', () => {
       judge_mode: 'simulated', model: 'simulated-v1', protocol: 'openai',
       version: '1'.repeat(64), prompt_version: '2'.repeat(64), call_limit: 6,
     }
+    d.items.forEach((r, i) => Object.assign(r, { call: {
+      state: 'RESPONSE', call_id: '00000000-0000-4000-8000-00000000000' + i,
+      claim_version: 1, reserved_at: '2026-12-28T00:00:00Z', prompt_hash: 'a'.repeat(64),
+      latency_ms: 1, usage_known: i !== 5, input_tokens: i === 5 ? null : 100,
+      output_tokens: i === 5 ? null : 20,
+    } }))
     d.usage = { reserved: 6, responses: 6, known_input: 500, known_output: 100, unknown: 1 }
     return d
   }
@@ -408,5 +414,85 @@ describe('offline execution identity', () => {
     await rejects({ ...d, usage: undefined })
     for (const invalid of [{ reserved: 7 }, { unknown: -1 }, { known_output: true }, { responses: 0 }])
       await rejects({ ...d, usage: { ...d.usage, ...invalid } } as Report)
+  })
+
+  function partialReport() {
+    const d = simulated()
+    d.judge_mode = 'live'
+    d.execution = {
+      ...d.execution!, judge_mode: 'live', model: 'glm-5.3', source: 'offline_test',
+      run_id: 'synthetic', tree: '0'.repeat(40), expires: 1, budget_micro: 1000000,
+      contract_sha256: 'f'.repeat(64),
+      prompts: Object.fromEntries(order.map(k => [k, 'a'.repeat(64)])) as Record<typeof order[number], string>,
+    }
+    for (const r of d.items) {
+      Object.assign(r.call!, { reserve_micro: 103000, estimated_micro: 1120, cached_tokens: 40,
+        usage_known: true, input_tokens: 100, output_tokens: 20 })
+    }
+    const last = d.items[5]
+    correct(last, [])
+    last.machine = { status: 'FAILED', present: null, error_code: 'RESULT_UNKNOWN', confidence: null, spans: [] }
+    last.review_reason = 'llm_error'
+    Object.assign(last.call!, {state:'UNKNOWN', latency_ms:null, usage_known:false, estimated_micro:null,
+      cached_tokens:null, input_tokens:null, output_tokens:null})
+    last.decision!.review_version = 3
+    Object.assign(d, { max_reviews:3, effective_max_reviews:3, human:3, auto:3, review_version:3,
+      required_reviews:3, completed_reviews:3, corrected:2, mandatory:2, stop_reason:'LEASE_EXPIRED' })
+    d.usage!.responses = 5
+    d.cost = { estimated_micro:5600, held_micro:103000, remaining_micro:891400,
+      known_cached:200, assumed_misses:0, bill_micro:null, unpriced:1 }
+    return d
+  }
+  it('preserves partial unknown usage and distinguishes offline and provider estimates', async () => {
+    const d = partialReport()
+    expect(executionSummary(await load(d))).toContain('总费用未知')
+    expect(executionSummary(d)).toContain('受控协议离线替身')
+    d.execution!.source = 'provider'
+    d.execution!.tree = 'f'.repeat(40)
+    expect(executionSummary(await load(d))).toContain('非账单')
+    for (const field of ['estimated_micro', 'held_micro', 'remaining_micro', 'known_cached', 'bill_micro'])
+      await rejects({ ...d, cost:{ ...d.cost!, [field]:1 } })
+    d.items[0].call!.cached_tokens = 101
+    await rejects(d)
+  })
+  it('D01 counts mismatched tokens, holds the reservation and rejects false settlements', async () => {
+    const d = partialReport()
+    const last = d.items[5]
+    d.stop_reason = last.machine.error_code = 'MODEL_MISMATCH'
+    Object.assign(last.call!, {
+      state: 'RESPONSE', latency_ms: 1, usage_known: true,
+      cached_tokens: 40, input_tokens: 100, output_tokens: 20,
+    })
+    Object.assign(d.usage!, { known_input: 600, known_output: 120, responses: 6, unknown: 0 })
+    d.cost!.known_cached = 240
+    const summary = executionSummary(await load(d))
+    expect(summary).toContain('用量未知 0 项')
+    expect(summary).toContain('总费用未知，1 项无法估算，预留 ¥0.103000')
+    expect(summary).toContain('估算小计 ¥0.005600')
+    expect(summary).toContain('剩余预算 ¥0.891400')
+    await rejects({ ...d, cost: { ...d.cost!, held_micro: 0, remaining_micro: 994400 } })
+    await rejects({ ...d, cost: { ...d.cost!, unpriced: 0 } })
+    const priced = structuredClone(d)
+    priced.items[5].call!.estimated_micro = 1120
+    Object.assign(priced.cost!, {
+      unpriced: 0, estimated_micro: 6720, held_micro: 0, remaining_micro: 993280,
+    })
+    await rejects(priced)
+    // Matched-model truncation still has a price. The human correction remains necessary.
+    priced.stop_reason = priced.items[5].machine.error_code = 'INCOMPLETE'
+    expect(await load(priced)).toEqual(priced)
+    d.stop_reason = last.machine.error_code = 'INCOMPLETE'
+    await rejects(d)
+  })
+  it.each(['input', 'reset', 'unknown', 'duplicate', 'flag'])('CP-R06-001 %s', async fault => {
+    const d = simulated()
+    Object.assign(d.items[5].call!, {usage_known:true, input_tokens:100, output_tokens:20})
+    Object.assign(d.usage!, {known_input:600, known_output:120, unknown:0})
+    if (fault === 'input') d.usage!.known_input = 0
+    if (fault === 'reset') d.usage = {reserved:0,responses:0,unknown:0,known_input:0,known_output:0}
+    if (fault === 'unknown') d.items[0].call!.state = 'UNKNOWN'
+    if (fault === 'duplicate') d.items[0].call!.call_id = d.items[1].call!.call_id
+    if (fault === 'flag') d.items[0].call!.usage_known = false
+    await rejects(d)
   })
 })

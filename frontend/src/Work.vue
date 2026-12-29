@@ -313,8 +313,8 @@ function confirmDecision() {
             >
           </div>
           <p>{{ !item.review_reason && blocked ? '等待预算分配' : reason(item.review_reason) }}</p>
-          <small v-if="job.judge_mode === 'simulated' && machine.error_code">
-            模拟调用 · {{ machine.error_code }}
+          <small v-if="job.judge_mode !== 'mock' && machine.error_code">
+            {{ job.judge_mode === 'live' ? '受控调用' : '模拟调用' }} · {{ machine.error_code }}
           </small>
           <div v-if="!machine.spans.length" class="noquote">无机器引用</div>
           <div v-for="(s, i) in machine.spans" :key="i" class="quote">

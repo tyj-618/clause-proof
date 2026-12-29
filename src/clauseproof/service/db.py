@@ -49,6 +49,7 @@ class Job(Base):
     request_hash: Mapped[str] = mapped_column(sa.String(64))
     title: Mapped[str] = mapped_column(sa.String(200))
     execution: Mapped[dict] = mapped_column(server_default=sa.FetchedValue())
+    stop_reason: Mapped[str | None]
     contract_text: Mapped[str]
     max_reviews: Mapped[int]
     review_version: Mapped[int] = mapped_column(server_default="0")
@@ -87,6 +88,10 @@ class Item(Base):
     prompt_hash: Mapped[str | None]
     call_state: Mapped[str] = mapped_column(server_default="NONE")
     latency_ms: Mapped[float | None]
+    dispatched_at: Mapped[datetime | None]
+    reserve_micro: Mapped[int | None] = mapped_column(sa.BigInteger)
+    estimated_micro: Mapped[int | None] = mapped_column(sa.BigInteger)
+    cached_tokens: Mapped[int | None]
     input_tokens: Mapped[int | None]
     output_tokens: Mapped[int | None]
 

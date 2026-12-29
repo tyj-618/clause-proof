@@ -514,3 +514,52 @@ test('R06 local identity, evidence, capacity recovery and final usage', async ({
   expect(JSON.stringify([health, blocked, final]) + await page.locator('body').innerText())
     .not.toMatch(/offline-placeholder|SYNTHETIC_SENTINEL|Authorization|Traceback|postgresql:|<contract>/i)
 })
+
+test('R07 offline controlled job, immutable usage and contradictory snapshots', async ({ page }) => {
+  const seed = await (await page.request.get('/api/test-fixture')).json()
+  const id = seed.job_id
+  expect(seed.mock_sends).toBe(6)
+  const before = await read(page, id)
+  expect(before.execution?.source).toBe('offline_test')
+  expect(before.cost?.estimated_micro).toBe(6720)
+  await page.goto('/jobs/' + id)
+  await version(page, 0)
+  await expect(page.getByTestId('execution')).toContainText('受控协议离线替身')
+  await row(page, 'GOVERNING_LAW').click()
+  await page.getByText(/定位原文/).click()
+  await expect(page.locator('.paper .current')).toHaveText(law)
+  await page.getByRole('combobox').selectOption({ label: '1' })
+  await button(page, '追加名额').click()
+  await version(page, 1)
+  await row(page, 'CAP_ON_LIABILITY').click()
+  await button(page, '不存在').click()
+  await page.getByLabel('复核说明').fill('Offline workflow fixture')
+  await decide(page)
+  const final = await finish(page, id, 2)
+  expect(final.usage).toEqual(before.usage)
+  expect(final.cost).toEqual(before.cost)
+  expect(final.execution).toEqual(before.execution)
+  const writes: string[] = []
+  page.on('request', req => { if (req.method() === 'POST') writes.push(req.url()) })
+  for (const suffix of ['/final-report', '/review']) {
+    const endpoint = root + id + suffix
+    for (const fault of ['input', 'reset', 'unknown', 'cost']) {
+      await page.route(endpoint, async route => {
+        const response = await route.fetch()
+        const data = await response.json()
+        if (fault === 'input') data.usage.known_input = 0
+        if (fault === 'reset') for (const key of Object.keys(data.usage)) data.usage[key] = 0
+        if (fault === 'unknown') data.items[0].call.state = 'UNKNOWN'
+        if (fault === 'cost') data.cost.estimated_micro++
+        await route.fulfill({ response, json: data })
+      })
+      await page.goto('/jobs/' + id + (suffix === '/review' ? '' : '/report'))
+      await expect(page.getByRole('alert')).toContainText('调用明细')
+      await expect(page.locator('.work, .line')).toHaveCount(0)
+      await page.unroute(endpoint)
+    }
+  }
+  expect(writes).toEqual([])
+  expect(await (await page.request.get(root + id + '/final-report')).json()).toEqual(final)
+  console.log('R07 offline_test, 6 mock sends, 8 contradictory snapshots rejected, 0 repair writes')
+})

@@ -1,0 +1,29 @@
+{
+  "sha256": "427cefdbdb4667d26c44633c48dd7affe9b8626b1bacc8487a099af1401c0325",
+  "labels": {
+    "GOVERNING_LAW": [
+      "present",
+      "This agreement is governed by the laws of California."
+    ],
+    "CAP_ON_LIABILITY": [
+      "uncertain",
+      "Each party's total liability under this agreement is limited to twelve thousand trial credits, except that liability for deliberate destruction of the other party's original drawings is unlimited."
+    ],
+    "UNCAP_LIABILITY": [
+      "present",
+      "liability for deliberate destruction of the other party's original drawings is unlimited."
+    ],
+    "ANTI_ASSIGNMENT": [
+      "absent",
+      null
+    ],
+    "TERMINATION_FOR_CONVENIENCE": [
+      "absent",
+      null
+    ],
+    "NOTICE_PERIOD_TO_TERMINATE_RENEWAL": [
+      "present",
+      "This agreement renews automatically for successive one-year terms unless either party gives written notice of nonrenewal at least thirty days before the end of the current term."
+    ]
+  }
+}

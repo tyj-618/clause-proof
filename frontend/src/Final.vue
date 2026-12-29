@@ -50,7 +50,7 @@ const back = '/jobs/' + report.job_id
           <strong><small>最终 </small>{{ labels[row.final_present] }}</strong>
           <span class="tag" :class="row.final_source">{{ sources[row.final_source] }}</span>
           <span>{{ reason(row.review_reason) }}
-            <small v-if="report.judge_mode === 'simulated' && row.machine.error_code">
+            <small v-if="report.judge_mode !== 'mock' && row.machine.error_code">
               {{ row.machine.error_code }}
             </small>
           </span>
