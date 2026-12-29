@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
@@ -48,7 +48,7 @@ class Receipt(BaseModel):
     status: str
     total_items: int
     created_at: datetime
-    judge_mode: Literal["mock", "simulated"]
+    judge_mode: Literal["mock", "simulated", "live"]
     execution: dict
 
 
@@ -105,6 +105,8 @@ class Results(Progress):
 def submit(
     db: Sessions, body: Submission, key: str, response: Response, profile: Profile
 ) -> Receipt:
+    if type(profile) is not Profile or key.startswith("r07:"):
+        raise HTTPException(422, "Invalid local submission")
     digest = body.digest()
     with db.begin() as session:
         stmt = insert(Job).values(
@@ -232,6 +234,8 @@ def read(db: Sessions, job_id: UUID) -> Results:
 
 def create_app(db: Sessions | None = None, profile: Profile | None = None) -> FastAPI:
     profile = profile or Profile.configured()
+    if type(profile) is not Profile:
+        raise ValueError("Offline service only")
     db = db or sessionmaker(engine())
     app = FastAPI(title="ClauseProof · local offline")
 
@@ -256,10 +260,16 @@ def create_app(db: Sessions | None = None, profile: Profile | None = None) -> Fa
 
     @app.post(ROOT, status_code=202)
     def create(
+        request: Request,
         body: Submission,
         response: Response,
         idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
     ) -> Receipt:
+        if request.query_params or any(
+            k in request.headers
+            for k in ("authorization", "x-api-key", "api-key", "x-provider-key")
+        ):
+            raise HTTPException(422, "Invalid local submission")
         if not idempotency_key.strip() or "\x00" in idempotency_key:
             raise HTTPException(422, "Invalid key")
         return submit(db, body, idempotency_key, response, profile)

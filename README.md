@@ -7,6 +7,10 @@
 
 数据基础：[CUAD v1](https://huggingface.co/datasets/theatticusproject/cuad)（510 份真实英文合同，13,823 条 span 标注）。
 
+## CP-R07 受控模型协议与费用审计
+
+在源码根目录运行 `uv run python -m clauseproof.service.controlled preflight`，离线核对一份虚构合同、六条 Prompt 摘要、请求参数和费用估算。该命令无需密钥或数据库。普通工作台只创建 mock 或 simulated 任务。受控协议验收只用内存替身，真实发送已锁定。拟申请 ¥1.00 仅供估算，当前授权 ¥0.00。参见[执行边界、恢复规则和离线复验](docs/cp-r07-controlled-live-model.md)。
+
 ## CP-R06 离线模型协议与异步调用
 
 默认仍用 Mock。可在专用测试库运行 [离线协议模拟](docs/cp-r06-model-execution.md)，用现有工作台验证 Prompt、OpenAI 兼容报文、证据路由及人工复核。每条款最多申请一次发送，无法确认结果时保留名额并转人工。模拟 Token 仅用于验证统计，真实模型调用为零。

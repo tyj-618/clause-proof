@@ -60,7 +60,31 @@ export type Decision = {
   final_present: Verdict
   evidence: Evidence[]
 }
+type Call = {
+  state: string
+  call_id: string | null
+  claim_version: number | null
+  reserved_at: string | null
+  prompt_hash: string | null
+  latency_ms: number | null
+  usage_known: boolean
+  input_tokens: number | null
+  output_tokens: number | null
+  cached_tokens?: number | null
+  reserve_micro?: number
+  estimated_micro?: number | null
+}
+type Cost = {
+  estimated_micro: number
+  remaining_micro: number
+  held_micro: number
+  unpriced: number
+  known_cached: number
+  assumed_misses: number
+  bill_micro: null
+}
 type Row = {
+  call?: Call
   clause: Clause
   machine: Machine
   review_reason: string | null
@@ -78,7 +102,7 @@ export type FinalItem = Row & {
   final_present: Verdict
   final_evidence: Evidence[]
 }
-export type Mode = 'mock' | 'simulated'
+export type Mode = 'mock' | 'simulated' | 'live'
 export type Execution = {
   judge_mode: Mode
   model: string
@@ -86,6 +110,13 @@ export type Execution = {
   version: string
   prompt_version: string
   call_limit: number
+  run_id?: string
+  source?: 'offline_test' | 'provider'
+  prompts?: Record<Clause, string>
+  budget_micro?: number
+  tree?: string
+  expires?: number
+  contract_sha256?: string
 }
 export type Usage = {
   reserved: number
@@ -98,6 +129,26 @@ export type Usage = {
 export function executionSummary(job: Base) {
   if (job.judge_mode === 'mock') return '本地 Mock · 无协议调用'
   const u = job.usage!
+  if (job.judge_mode === 'live') {
+    const test = job.execution!.source === 'offline_test'
+    const cost = job.cost
+    const money = (micro: number) => '¥' + (micro / 1000000).toFixed(6)
+    return [
+      test ? '受控协议离线替身' : '供应商协议返回',
+      job.execution!.model,
+      '已占名额 ' + u.reserved + '/' + job.execution!.call_limit,
+      (test ? '已知模拟' : '已知') + ' Token 输入 ' + u.known_input + ' / 输出 ' + u.known_output,
+      '用量未知 ' + u.unknown + ' 项',
+      cost && cost.unpriced < u.reserved &&
+        (test ? '已知模拟估算小计 ' : '已知估算小计（非账单）') + money(cost.estimated_micro),
+      cost && cost.assumed_misses > 0 && '缺缓存明细按未命中估算 ' + cost.assumed_misses + ' 项',
+      cost && cost.unpriced > 0 &&
+        '总费用未知，' + cost.unpriced + ' 项无法估算，预留 ' + money(cost.held_micro),
+      cost && '剩余预算 ' + money(cost.remaining_micro),
+      cost && (test ? '离线无实际扣费' : '实际账单未知'),
+      job.stop_reason && '已停止 ' + job.stop_reason,
+    ].filter(Boolean).join(' · ')
+  }
   return [
     '离线协议模拟 · ' + job.execution!.model,
     '已占名额 ' + u.reserved + '/' + job.execution!.call_limit,
@@ -116,6 +167,8 @@ type Base = {
   judge_mode: Mode
   execution?: Execution
   usage?: Usage
+  cost?: Cost
+  stop_reason?: string | null
 }
 export type Progress = Base & {
   status: 'QUEUED' | 'RUNNING' | 'FAILED' | 'PLANNED' | 'BUDGET_INFEASIBLE'

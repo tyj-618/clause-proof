@@ -370,11 +370,12 @@ def test_upgrade_completed_and_queued_mock(db):
         assert "execution" not in {c["name"] for c in sa.inspect(conn).get_columns("review_jobs")}
         assert conn.exec_driver_sql("select count(*) from review_operations").scalar() == 1
         assert conn.exec_driver_sql("select count(*) from review_items").scalar() == 12
-        migrate(conn)
+        command.upgrade(cfg, "r06_model_execution")
         assert (
             conn.exec_driver_sql("select version_num from alembic_version").scalar()
             == "r06_model_execution"
         )
+        migrate(conn)
     new = create_app(db, SIM)
     assert read(new, path, "/final-report") == baseline
     assert read(new, pending, "")["judge_mode"] == "mock"

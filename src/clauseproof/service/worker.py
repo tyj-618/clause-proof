@@ -70,6 +70,37 @@ def query_for(token: Claim, clause: ClauseKey) -> Query:
     return Query(f"{token.job_id}::{clause.name}", str(token.job_id), clause, token.text)
 
 
+def mark_reserved(item: Item, token: Claim, fingerprint: str) -> UUID:
+    item.call_state = "RESERVED"
+    item.call_id = uuid4()
+    item.call_version = token.version
+    item.prompt_hash = fingerprint
+    item.reserved_at = now()
+    return item.call_id
+
+
+def record_result(job: Job, item: Item, token: Claim, call_id: UUID, result: Result) -> None:
+    if (
+        not item
+        or item.status != "PENDING"
+        or item.call_state != "RESERVED"
+        or item.call_id != call_id
+        or item.call_version != token.version
+        or result.query_id != f"{job.id}::{item.clause}"
+        or result.prompt_hash != item.prompt_hash
+    ):
+        raise LostClaim
+    item.call_state = (
+        "RESPONSE"
+        if result.input_tokens is not None or result.error in (None, "INVALID_BUSINESS")
+        else "ERROR"
+    )
+    item.latency_ms = result.latency_ms
+    item.input_tokens = result.input_tokens
+    item.output_tokens = result.output_tokens
+    complete(item, result.data, result.error)
+
+
 class Worker:
     def __init__(
         self,
@@ -188,32 +219,13 @@ class Worker:
                 item.call_state = "SKIPPED"
                 complete(item, None, "CALL_LIMIT")
                 return None
-            item.call_state = "RESERVED"
-            item.call_id = uuid4()
-            item.call_version = token.version
-            item.prompt_hash = fingerprint
-            item.reserved_at = now()
-            return item.call_id
+            return mark_reserved(item, token, fingerprint)
 
     def save_call(self, token: Claim, clause: ClauseKey, call_id: UUID, result: Result) -> None:
         with self.db.begin() as session:
             job = self.owned(session, token)
             item = session.get(Item, (job.id, clause.name))
-            if (
-                not item
-                or item.status != "PENDING"
-                or item.call_state != "RESERVED"
-                or item.call_id != call_id
-                or item.call_version != token.version
-                or result.query_id != f"{job.id}::{item.clause}"
-                or result.prompt_hash != item.prompt_hash
-            ):
-                raise LostClaim
-            item.call_state = "RESPONSE" if result.error in (None, "INVALID_BUSINESS") else "ERROR"
-            item.latency_ms = result.latency_ms
-            item.input_tokens = result.input_tokens
-            item.output_tokens = result.output_tokens
-            complete(item, result.data, result.error)
+            record_result(job, item, token, call_id, result)
             job.updated_at = now()
 
     def finalize(self, token: Claim) -> None:
@@ -266,8 +278,15 @@ def main() -> None:
     profile = Profile.configured()
     judge = FakeJudge() if profile.mode == "mock" else Simulation.local(profile)
     worker = Worker(sessionmaker(engine()), args.owner, judge, args.lease, args.attempts)
+    # Separate cleanup path: never dispatch or claim a controlled job in Worker.
+    from clauseproof.service.controlled import reap_expired
+
+    next_sweep = 0
     while True:
         try:
+            if not args.once and time.monotonic() >= next_sweep:
+                reap_expired(worker.db)
+                next_sweep = time.monotonic() + 10
             worked = worker.once()
         except sa.exc.SQLAlchemyError:
             if args.once:

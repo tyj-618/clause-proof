@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from clauseproof.locate import locate
 from clauseproof.models import ClauseKey, Route
 from clauseproof.service.db import Item, Job, Operation, Sessions
-from clauseproof.service.review import allocation, assign, audit, call_details
+from clauseproof.service.review import allocation, assign, audit, call_details, cost_audit
 
 
 class Input(BaseModel):
@@ -182,6 +182,8 @@ class Snapshot:
             pending_reviews=None if required is None else required - len(self.decisions),
             items=[],
         )
+        if job.execution["judge_mode"] == "live":
+            result.update(cost=cost_audit(job, self.items), stop_reason=job.stop_reason)
         if final:
             confirms = sum(d.action == "CONFIRM" for d in self.decisions.values())
             result.update(
