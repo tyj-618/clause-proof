@@ -4,7 +4,7 @@
 
 ## 启动开发演示
 
-使用 Python 3.12、uv、Node 24、npm 11 和 Docker Compose。进入仓库根目录，按 [CP-R03](cp-r03-review-service.md) 配好本项目专属凭据、容器和数据库，参照 [CP-R04](cp-r04-human-review.md) 检查迁移。使用已有开发卷时保留对应的密码文件。独立 Colima 环境按需启动。
+使用 Python 3.12、uv、Node 24、npm 11 和 Docker Compose。进入仓库根目录，按 [CP-R03](cp-r03-review-service.md) 配好本项目专属凭据、容器和数据库，按[开发库版本核对](cp-r03-review-service.md#开发库版本核对)检查迁移。使用已有开发卷时保留对应的密码文件。独立 Colima 环境按需启动。
 
 ```bash
 colima start --profile clauseproof-r03 --activate=false
@@ -16,7 +16,7 @@ uv run alembic current
 uv run alembic heads
 ```
 
-开发目标为 127.0.0.1 的 55431 端口和 clauseproof_dev。仓库 head 为 r04_human_review。若已经是该版本则直接启动 API。只有已确认的全新空库或已验证备份的 r03_jobs 开发库才运行 `uv run alembic upgrade head`。未知版本或凭据失配时停止，不清卷。
+开发目标为 127.0.0.1 的 55431 端口和 clauseproof_dev。工作台最初使用 `r04_human_review`。当前仓库 head 为 `r07_controlled`。检查实际库版本和旧候选同名迁移的费用约束后再启动，未知版本、约束或凭据失配时停止。
 
 ```bash
 uv run uvicorn clauseproof.service.api:create_app --factory --host 127.0.0.1 --port 8030

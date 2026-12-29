@@ -1,0 +1,79 @@
+name: Offline CI
+
+"on":
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: clauseproof
+          POSTGRES_DB: clauseproof_test
+          POSTGRES_PASSWORD: ephemeral-ci-only
+        ports:
+          - "55432:5432"
+        options: >-
+          --health-cmd "pg_isready -U clauseproof -d clauseproof_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.12.10"
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked python -m pytest -ra
+      - run: uv run --locked python -m pytest -m integration -ra
+        env:
+          CP_PG_PASSWORD: ephemeral-ci-only
+      - name: Verify live dispatch is blocked
+        run: |
+          uv run --locked python -m clauseproof.service.controlled preflight > "$RUNNER_TEMP/preflight.json"
+          uv run --locked python - "$RUNNER_TEMP/preflight.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          report = json.loads(Path(sys.argv[1]).read_text())
+          blockers = report.get("blockers")
+          required = {"NO_VERIFIED_BILLING_BOUND", "NO_EXTERNAL_APPROVAL"}
+          if report.get("authorized") is not False:
+              sys.exit("Live dispatch must remain unauthorized")
+          if not isinstance(blockers, list) or not required.issubset(blockers):
+              sys.exit("Unsafe or incomplete preflight")
+          print("authorized=false", *blockers)
+          PY
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run test:unit
+      - run: npm run build

@@ -2,9 +2,9 @@
 
 ## 在工作台复验
 
-仅使用合成合同。需要 Python 3.12、锁定依赖、Node、项目 Playwright 对应的 Chromium 和本地 PostgreSQL 16。通过 [R04 测试库说明](cp-r04-human-review.md) 准备专属测试容器，使用已配置的测试密码环境变量 CP_PG_PASSWORD。只使用 127.0.0.1 的 55432 和 clauseproof_test。不要在开发库运行这些用例。先停用旧版 Worker，避免旧版进程绕过新增的领取条件。
+仅使用合成合同。需要 Python 3.12、锁定依赖、Node、项目 Playwright 对应的 Chromium 和本地 PostgreSQL 16。按 [README 第二层](../README.md#运行三个后端可靠性案例) 启动并保持专属测试容器运行，使用已配置的测试密码环境变量 CP_PG_PASSWORD。只使用 127.0.0.1 的 55432 和 clauseproof_test。不要在开发库运行这些用例。先停用旧版 Worker，避免旧版进程绕过新增的领取条件。
 
-在项目根目录运行以下测试入口。它会创建随机 cp_test_ schema、升至 r06_model_execution，在 8015 启动本地 API 和独立 Worker。Ctrl+C 时停止子进程，仅移除本次 schema。
+在项目根目录运行以下测试入口。它会创建随机 cp_test_ schema、迁移至当前仓库 head `r07_controlled`（本阶段原版本为 `r06_model_execution`），在 8015 启动本地 API 和独立 Worker。Ctrl+C 时停止子进程，仅移除本次 schema。
 
 ```sh
 export CP_JUDGE_MODE=simulated CP_SIM_CALL_LIMIT=6 CP_SIM_SCENARIO=failure
