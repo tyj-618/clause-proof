@@ -1,4 +1,4 @@
-.PHONY: install check lint fmt test clean
+.PHONY: install check lint fmt test demo-reliability clean
 
 # uv 默认写 ~/.cache/uv，本机沙箱不允许；放进项目内也避免污染全局
 export UV_CACHE_DIR ?= $(CURDIR)/.uv-cache
@@ -20,6 +20,12 @@ fmt:
 
 test:
 	uv run pytest
+
+demo-reliability:
+	uv run --locked python -m pytest -m integration -vs --tb=short \
+		tests/test_service_pg.py::test_concurrent_submit \
+		tests/test_controlled_pg.py::test_after_commit_recovered \
+		tests/test_controlled_pg.py::test_third_mismatch_manual
 
 clean:
 	rm -rf .pytest_cache .ruff_cache .coverage htmlcov
